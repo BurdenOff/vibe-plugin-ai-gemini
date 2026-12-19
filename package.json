@@ -59,10 +59,10 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Algoshred/vibe-plugin-ai-gemini.git"
+    "url": "git+https://github.com/BurdenOff/vibe-plugin-ai-gemini.git"
   },
   "bugs": {
-    "url": "https://github.com/Algoshred/vibe-plugin-ai-gemini/issues"
+    "url": "https://github.com/BurdenOff/vibe-plugin-ai-gemini/issues"
   },
   "homepage": "https://vibecontrols.com",
   "publishConfig": {
