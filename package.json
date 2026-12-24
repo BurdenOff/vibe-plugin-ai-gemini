@@ -28,7 +28,7 @@
     "audit": "bun audit --audit-level=high"
   },
   "dependencies": {
-    "@google/genai": "^2.32.0",
+    "@google/genai": "^3.12.0",
     "@vibecontrols/plugin-sdk": "2026.601.1",
     "elysia": "^1.4.30"
   },
