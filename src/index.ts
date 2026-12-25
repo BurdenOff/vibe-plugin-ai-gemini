@@ -8,6 +8,19 @@
 
 import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
+import {
+  cliFailureMessage,
+  cliVersion,
+  hostEnv,
+  installNpmCli,
+  nodeMajor,
+  prereqInstallResult,
+  resolveCli,
+  runCliPrompt,
+  type CliErrorHint,
+  type InstallOutcome,
+  type VendorCliEnv,
+} from "./vendor-cli.js";
 import type {
   HostServices,
   VibePlugin,
@@ -247,21 +260,47 @@ function platformExeName(base: string): string {
   return process.platform === "win32" ? `${base}.exe` : base;
 }
 
-function resolveCliBin(): string {
-  const found =
-    typeof Bun !== "undefined" && typeof Bun.which === "function"
-      ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
-      : null;
-  if (found) return found;
-  return platformExeName(CLI_COMMAND);
+/**
+ * Resolved on every use, not once at load: a CLI installed by
+ * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
+ * agent's PATH) is found without a restart (BOFF-33913).
+ */
+function cliBin(): string {
+  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
 }
-const CLI_BIN = resolveCliBin();
 
 const DISPLAY_NAME = "Google Gemini";
 const DEFAULT_MODEL = "gemini-2.5-flash";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 const CLI_NPM_PACKAGE = "@google/gemini-cli";
+/** The Gemini CLI needs Node.js 20+; on Node 18 it crashes with "File is not defined". */
+const MIN_NODE_MAJOR = 20;
+const CLI_TIMEOUT_MS = 300_000;
+const INSTALL_HINT =
+  "npm install -g @google/gemini-cli   (needs Node.js 20 or newer; or: bun add -g @google/gemini-cli)";
+const NODE_STEP =
+  "The Gemini CLI needs Node.js 20 or newer: install it from https://nodejs.org (or with nvm), then run `vibe ai install gemini` again.";
+
+/** Known CLI failure causes and what to do (BOFF-33913). */
+const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match:
+      /File is not defined|Unsupported engine|requires node|SyntaxError: Unexpected token|env: '?node'?: No such file|node: not found/i,
+    nextStep: NODE_STEP,
+  },
+  {
+    match:
+      /GEMINI_API_KEY|auth(entication)? method|login with google|not authenticated|API key not valid|\b401\b|\b403\b/i,
+    nextStep:
+      "Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google.",
+  },
+  {
+    match: /could not be started|not found in \$PATH|ENOENT/i,
+    nextStep:
+      "Install it with `vibe ai install gemini` (or Plugins > Gemini > Prerequisites).",
+  },
+];
 
 const KNOWN_MODELS: AIModelInfo[] = [
   {
@@ -533,21 +572,20 @@ class GeminiCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     const args = this.buildArgs(model, prompt, config);
-    const proc = Bun.spawn([CLI_BIN, ...args], {
-      stdout: "pipe",
-      stderr: "pipe",
+    const timeoutMs =
+      (config.providerConfig?.timeoutMs as number) || CLI_TIMEOUT_MS;
+    const result = await runCliPrompt([cliBin(), ...args], {
       cwd: config.workingDirectory || process.cwd(),
       env: await this.spawnEnv(),
-      timeout: (config.providerConfig?.timeoutMs as number) || 300_000,
+      timeoutMs,
     });
+    const { stdout, stderr, exitCode } = result;
 
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
-
-    if (exitCode !== 0 && !stdout) {
+    // A non-zero exit is an error even with output (sign-in prompts and
+    // Node.js crashes used to come back as the answer).
+    if (exitCode !== 0 || result.timedOut) {
       throw new Error(
-        `${DISPLAY_NAME} CLI exited with code ${exitCode}: ${stderr}`,
+        cliFailureMessage(DISPLAY_NAME, result, CLI_ERROR_HINTS, timeoutMs),
       );
     }
 
@@ -575,7 +613,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     const args = this.buildArgs(model, prompt, config);
-    const proc = Bun.spawn([CLI_BIN, ...args], {
+    const proc = Bun.spawn([cliBin(), ...args], {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
@@ -598,7 +636,17 @@ class GeminiCliAdapter implements ProviderAdapter {
       reader.releaseLock();
     }
 
-    await proc.exited;
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) {
+      const stderr = await new Response(proc.stderr).text();
+      throw new Error(
+        cliFailureMessage(
+          DISPLAY_NAME,
+          { exitCode, stdout: fullContent, stderr, timedOut: false },
+          CLI_ERROR_HINTS,
+        ),
+      );
+    }
     onChunk({ type: "done", content: "" });
 
     const inputTokens = Math.ceil(prompt.length / 4);
@@ -613,28 +661,8 @@ class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0) {
-        return {
-          ok: true,
-          message: `${DISPLAY_NAME} CLI ${proc.stdout.toString().trim()} (mode: cli)`,
-        };
-      }
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not available (exit code ${proc.exitCode})`,
-      };
-    } catch {
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
-      };
-    }
+    const r = geminiCliReadiness();
+    return { ok: r.ready, message: r.message };
   }
 
   async listModels(): Promise<AIModelInfo[]> {
@@ -646,12 +674,27 @@ class GeminiCliAdapter implements ProviderAdapter {
     prompt: string,
     config: AISessionConfig,
   ): string[] {
-    const args: string[] = ["prompt"];
-    if (model && model !== "default") args.push("--model", model);
-    args.push(...permissionFlags(config.permissionMode));
-    args.push(prompt);
-    return args;
+    return geminiCliArgs(model, prompt, config.permissionMode);
   }
+}
+
+/**
+ * Headless Gemini CLI arguments. `-p` runs one prompt and exits; a bare
+ * positional (the old `prompt <text>`) starts the interactive UI instead.
+ * `--skip-trust` stops the folder-trust question in an unattended run.
+ */
+export function geminiCliArgs(
+  model: string,
+  prompt: string,
+  mode: PermissionMode | undefined,
+): string[] {
+  return [
+    "--skip-trust",
+    ...(model && model !== "default" ? ["--model", model] : []),
+    ...permissionFlags(mode),
+    "-p",
+    prompt,
+  ];
 }
 
 /**
@@ -793,6 +836,29 @@ class GeminiProvider implements AIAgentProvider {
 
   getDisplayName(): string {
     return DISPLAY_NAME;
+  }
+
+  /**
+   * Readiness for the provider picker (BOFF-33913): an API key makes the SDK
+   * mode usable without the CLI; otherwise the Gemini CLI has to run.
+   */
+  async getReadiness(): Promise<{
+    installed: boolean;
+    ready: boolean;
+    version?: string;
+    message: string;
+    nextStep?: string;
+  }> {
+    const cli = geminiCliReadiness();
+    const apiKey = await this.resolveApiKey().catch(() => undefined);
+    if (apiKey && !cli.ready) {
+      return {
+        installed: true,
+        ready: true,
+        message: `${DISPLAY_NAME} API (SDK mode); the Gemini CLI is not usable: ${cli.message}`,
+      };
+    }
+    return cli;
   }
 
   getPrereqApiPrefix(): string {
@@ -1179,7 +1245,7 @@ class GeminiProvider implements AIAgentProvider {
 
     try {
       // Cross-platform binary discovery via Bun.which (handles PATHEXT on Windows).
-      if (Bun.which(CLI_COMMAND, { PATH: process.env.PATH })) {
+      if (resolveCli(CLI_COMMAND)) {
         this.currentMode = "cli";
         this.log("info", "Auto-detected CLI mode (gemini binary found)");
         return;
@@ -1266,102 +1332,106 @@ class GeminiProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([CLI_BIN, "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
-  }
-  return null;
-}
-
 /**
- * Install a global npm CLI, runtime-resiliently. The agent always ships Bun
- * (it IS a Bun process) but NOT npm/node — the production agent image is Alpine
- * + Bun only — so a hard-coded `npm install -g` silently fails there. We try
- * each available global installer in turn and report the last error.
+ * State of the Gemini CLI for the provider picker and `vibe ai list`
+ * (BOFF-33913): installed, runnable, and the Node.js it needs.
  */
-function installGlobalNpmCli(pkgSpec: string): {
-  ok: boolean;
+export function geminiCliReadiness(host: VendorCliEnv = hostEnv()): {
+  installed: boolean;
+  ready: boolean;
+  version?: string;
   message: string;
+  nextStep?: string;
 } {
-  const candidates: string[][] = [
-    ["bun", "install", "-g", pkgSpec],
-    ["npm", "install", "-g", pkgSpec],
-  ];
-  let lastError = "";
-  for (const cmd of candidates) {
-    const exe = cmd[0]!;
-    if (!Bun.which(exe, { PATH: process.env.PATH })) continue;
-    try {
-      const proc = Bun.spawnSync(cmd, {
-        timeout: 180_000,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      if (proc.exitCode === 0) return { ok: true, message: cmd.join(" ") };
-      lastError =
-        proc.stderr.toString().trim() || `${exe} exited ${proc.exitCode}`;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-    }
+  const bin = resolveCli(CLI_COMMAND, host);
+  const node = nodeMajor(host);
+  if (!bin) {
+    return {
+      installed: false,
+      ready: false,
+      message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
+      nextStep:
+        node !== null && node < MIN_NODE_MAJOR
+          ? NODE_STEP
+          : `Run \`vibe ai install gemini\` (or Plugins > Gemini > Prerequisites). By hand: ${INSTALL_HINT}`,
+    };
+  }
+  const version = cliVersion(CLI_COMMAND, host);
+  if (!version) {
+    return {
+      installed: true,
+      ready: false,
+      message:
+        node !== null && node < MIN_NODE_MAJOR
+          ? `${DISPLAY_NAME} CLI is installed but cannot run on Node.js ${node}.`
+          : `${DISPLAY_NAME} CLI is installed at ${bin} but \`gemini --version\` failed.`,
+      nextStep: NODE_STEP,
+    };
   }
   return {
-    ok: false,
-    message:
-      lastError ||
-      `No global installer (bun/npm) found. Run manually: bun install -g ${pkgSpec}`,
+    installed: true,
+    ready: true,
+    version,
+    message: `${DISPLAY_NAME} CLI ${version}`,
   };
 }
 
-function createPrereqsRoutes() {
+/** Install the Gemini CLI, refusing early (with the fix) on an old Node.js. */
+export function installGeminiCli(
+  host: VendorCliEnv = hostEnv(),
+): InstallOutcome {
+  const node = nodeMajor(host);
+  if (node !== null && node < MIN_NODE_MAJOR) {
+    return {
+      ok: false,
+      message: `This machine has Node.js ${node}; the Gemini CLI needs Node.js ${MIN_NODE_MAJOR} or newer (on Node ${node} it crashes with "File is not defined").`,
+      manual:
+        "install Node.js 20+ from https://nodejs.org, then run `vibe ai install gemini`",
+    };
+  }
+  return installNpmCli(CLI_NPM_PACKAGE, { host });
+}
+
+export function createPrereqsRoutes(
+  install: () => InstallOutcome = installGeminiCli,
+  readiness: () => ReturnType<typeof geminiCliReadiness> = geminiCliReadiness,
+) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", () => {
-      const version = getCliVersion();
+      const r = readiness();
       return {
-        satisfied: Boolean(version),
-        missing: version
+        satisfied: r.ready,
+        missing: r.ready
           ? []
           : [
               {
                 name: CLI_COMMAND,
                 kind: "npm" as const,
                 requiresSudo: false,
-                description: `${DISPLAY_NAME} CLI for CLI mode`,
+                description: `${r.message} ${r.nextStep ?? ""}`.trim(),
               },
             ],
       };
     })
     .post("/install", () => {
-      if (getCliVersion()) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
+      if (readiness().ready)
+        return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      const outcome = install();
+      if (outcome.ok) {
+        const after = readiness();
+        if (!after.ready) {
+          return prereqInstallResult(CLI_COMMAND, {
+            ok: false,
+            message: `${outcome.message} finished, but ${after.message}`,
+            manual: after.nextStep ?? INSTALL_HINT,
+          });
+        }
+        return prereqInstallResult(CLI_COMMAND, outcome);
       }
-
-      const result = installGlobalNpmCli(CLI_NPM_PACKAGE);
-      if (result.ok) {
-        return {
-          ok: true,
-          installed: [CLI_COMMAND],
-          pendingSudo: [],
-          errors: [],
-        };
-      }
-      return {
-        ok: false,
-        installed: [],
-        pendingSudo: [],
-        errors: [{ name: CLI_COMMAND, message: result.message }],
-      };
+      return prereqInstallResult(CLI_COMMAND, {
+        ...outcome,
+        manual: outcome.manual || INSTALL_HINT,
+      });
     });
 }
 
