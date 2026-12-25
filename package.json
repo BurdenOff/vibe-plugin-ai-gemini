@@ -15,7 +15,7 @@
   "scripts": {
     "build": "bun build ./src/index.ts --outdir ./dist --target bun --minify-syntax --minify-whitespace --external elysia && tsc -p tsconfig.build.json",
     "dev": "tsc -p tsconfig.build.json --watch",
-    "lint": "eslint .",
+    "lint": "bun lint",
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "type:check": "boff gate -- bun check --no-pretty",
@@ -33,10 +33,10 @@
     "elysia": "^1.4.30"
   },
   "devDependencies": {
-    "@burdenoff/toolchain": "2026.1107.11",
-    "@types/bun": "^1.4.4",
+    "@burdenoff/toolchain": "2026.1224.6",
+    "@types/bun": "^1.5.0",
     "eslint": "^9.39.5",
-    "knip": "^6.44.1",
+    "knip": "^6.49.0",
     "rimraf": "^6.1.4",
     "typescript": "6.0.3"
   },
@@ -94,7 +94,7 @@
     "minimatch": ">=3.1.3",
     "protobufjs": "^7.6.1"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
   "boff": {
     "type": "plugin",
     "sanity": {
