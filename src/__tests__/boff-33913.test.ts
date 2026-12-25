@@ -78,9 +78,9 @@ describe("geminiCliArgs", () => {
 });
 
 describe("geminiCliReadiness", () => {
-  it("is ready when the CLI answers --version", () => {
+  it("is ready when the CLI answers --version", async () => {
     expect(
-      geminiCliReadiness(host({ gemini: "0.74.1", node: "v22.1.0" })),
+      await geminiCliReadiness(host({ gemini: "0.74.1", node: "v22.1.0" })),
     ).toMatchObject({
       installed: true,
       ready: true,
@@ -88,35 +88,39 @@ describe("geminiCliReadiness", () => {
     });
   });
 
-  it("names Node.js 20 when the CLI cannot run on an old Node", () => {
-    const r = geminiCliReadiness(host({ gemini: null, node: "v18.19.0" }));
+  it("names Node.js 20 when the CLI cannot run on an old Node", async () => {
+    const r = await geminiCliReadiness(
+      host({ gemini: null, node: "v18.19.0" }),
+    );
     expect(r).toMatchObject({ installed: true, ready: false });
     expect(r.message).toContain("Node.js 18");
     expect(r.nextStep).toContain("Node.js 20");
   });
 
-  it("points to vibe ai install when missing", () => {
-    const r = geminiCliReadiness(host({ node: "v22.0.0" }));
+  it("points to vibe ai install when missing", async () => {
+    const r = await geminiCliReadiness(host({ node: "v22.0.0" }));
     expect(r.installed).toBe(false);
     expect(r.nextStep).toContain("vibe ai install gemini");
-    expect(geminiCliReadiness(host({ node: "v18.0.0" })).nextStep).toContain(
-      "Node.js 20",
-    );
+    expect(
+      (await geminiCliReadiness(host({ node: "v18.0.0" }))).nextStep,
+    ).toContain("Node.js 20");
   });
 });
 
 describe("installGeminiCli", () => {
-  it("refuses on Node 18 with the cause", () => {
+  it("refuses on Node 18 with the cause", async () => {
     const calls: string[][] = [];
-    const r = installGeminiCli(host({ node: "v18.19.0", calls }));
+    const r = await installGeminiCli(host({ node: "v18.19.0", calls }));
     expect(r.ok).toBe(false);
     expect(r.message).toContain("File is not defined");
     expect(calls.some((c) => c.includes("@google/gemini-cli"))).toBe(false);
   });
 
-  it("installs the npm package on a current Node", () => {
+  it("installs the npm package on a current Node", async () => {
     const calls: string[][] = [];
-    expect(installGeminiCli(host({ node: "v22.0.0", calls })).ok).toBe(true);
+    expect((await installGeminiCli(host({ node: "v22.0.0", calls }))).ok).toBe(
+      true,
+    );
     expect(calls.some((c) => c.includes("@google/gemini-cli"))).toBe(true);
   });
 });

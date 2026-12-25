@@ -663,7 +663,7 @@ class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    const r = geminiCliReadiness();
+    const r = await geminiCliReadiness();
     return { ok: r.ready, message: r.message };
   }
 
@@ -851,7 +851,7 @@ class GeminiProvider implements AIAgentProvider {
     message: string;
     nextStep?: string;
   }> {
-    const cli = geminiCliReadiness();
+    const cli = await geminiCliReadiness();
     const apiKey = await this.resolveApiKey().catch(() => undefined);
     if (apiKey && !cli.ready) {
       return {
@@ -1338,15 +1338,19 @@ class GeminiProvider implements AIAgentProvider {
  * State of the Gemini CLI for the provider picker and `vibe ai list`
  * (BOFF-33913): installed, runnable, and the Node.js it needs.
  */
-export function geminiCliReadiness(host: VendorCliEnv = hostEnv()): {
+export interface GeminiCliReadiness {
   installed: boolean;
   ready: boolean;
   version?: string;
   message: string;
   nextStep?: string;
-} {
+}
+
+export async function geminiCliReadiness(
+  host: VendorCliEnv = hostEnv(),
+): Promise<GeminiCliReadiness> {
   const bin = resolveCli(CLI_COMMAND, host);
-  const node = nodeMajor(host);
+  const node = await nodeMajor(host);
   if (!bin) {
     return {
       installed: false,
@@ -1358,7 +1362,7 @@ export function geminiCliReadiness(host: VendorCliEnv = hostEnv()): {
           : `Run \`vibe ai install gemini\` (or Plugins > Gemini > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = cliVersion(CLI_COMMAND, host);
+  const version = await cliVersion(CLI_COMMAND, host);
   if (!version) {
     return {
       installed: true,
@@ -1379,10 +1383,10 @@ export function geminiCliReadiness(host: VendorCliEnv = hostEnv()): {
 }
 
 /** Install the Gemini CLI, refusing early (with the fix) on an old Node.js. */
-export function installGeminiCli(
+export async function installGeminiCli(
   host: VendorCliEnv = hostEnv(),
-): InstallOutcome {
-  const node = nodeMajor(host);
+): Promise<InstallOutcome> {
+  const node = await nodeMajor(host);
   if (node !== null && node < MIN_NODE_MAJOR) {
     return {
       ok: false,
@@ -1395,12 +1399,13 @@ export function installGeminiCli(
 }
 
 export function createPrereqsRoutes(
-  install: () => InstallOutcome = installGeminiCli,
-  readiness: () => ReturnType<typeof geminiCliReadiness> = geminiCliReadiness,
+  install: () => InstallOutcome | Promise<InstallOutcome> = installGeminiCli,
+  readiness: () =>
+    GeminiCliReadiness | Promise<GeminiCliReadiness> = geminiCliReadiness,
 ) {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const r = readiness();
+    .get("/status", async () => {
+      const r = await readiness();
       return {
         satisfied: r.ready,
         missing: r.ready
@@ -1415,12 +1420,12 @@ export function createPrereqsRoutes(
             ],
       };
     })
-    .post("/install", () => {
-      if (readiness().ready)
+    .post("/install", async () => {
+      if ((await readiness()).ready)
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
-      const outcome = install();
+      const outcome = await install();
       if (outcome.ok) {
-        const after = readiness();
+        const after = await readiness();
         if (!after.ready) {
           return prereqInstallResult(CLI_COMMAND, {
             ok: false,
