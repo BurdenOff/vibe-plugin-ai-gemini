@@ -10,13 +10,16 @@ import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
-  cliVersion,
+  bunBinary,
+  cliLaunch,
+  commandVersion,
   hostEnv,
   installNpmCli,
   nodeMajor,
   prereqInstallResult,
   resolveCli,
   runCliPrompt,
+  shortVersion,
   type CliErrorHint,
   type InstallOutcome,
   type VendorCliEnv,
@@ -261,12 +264,31 @@ function platformExeName(base: string): string {
 }
 
 /**
+ * The Gemini CLI needs Node.js 20+; on Node 18 it crashes with "File is not
+ * defined". Where Node.js is missing or older, its script runs on the
+ * agent's Bun instead (Linux and macOS; Bun's shim does it on Windows when
+ * Node.js is missing).
+ */
+const MIN_NODE: [number, number] = [20, 0];
+const MIN_NODE_MAJOR = MIN_NODE[0];
+
+/**
  * Resolved on every use, not once at load: a CLI installed by
  * `/prereqs/install` (often into `~/.bun/bin`, which may not be on the
  * agent's PATH) is found without a restart (BOFF-33913).
  */
-function cliBin(): string {
-  return resolveCli(CLI_COMMAND) ?? platformExeName(CLI_COMMAND);
+async function cliCommand(): Promise<string[]> {
+  const launch = await cliLaunch(CLI_COMMAND, hostEnv(), { minNode: MIN_NODE });
+  return launch?.argv ?? [platformExeName(CLI_COMMAND)];
+}
+
+/**
+ * True when an old Node.js would run the CLI: on Windows (Bun's shim prefers
+ * Node.js when there is one) or where the agent's Bun cannot be found.
+ */
+function oldNodeBlocks(node: number | null, host: VendorCliEnv): boolean {
+  if (node === null || node >= MIN_NODE_MAJOR) return false;
+  return host.platform === "win32" || bunBinary(host) === null;
 }
 
 const DISPLAY_NAME = "Google Gemini";
@@ -274,8 +296,6 @@ const DEFAULT_MODEL = "gemini-2.5-flash";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 const CLI_NPM_PACKAGE = "@google/gemini-cli";
-/** The Gemini CLI needs Node.js 20+; on Node 18 it crashes with "File is not defined". */
-const MIN_NODE_MAJOR = 20;
 const CLI_TIMEOUT_MS = 300_000;
 const INSTALL_HINT =
   "npm install -g @google/gemini-cli   (needs Node.js 20 or newer; or: bun add -g @google/gemini-cli)";
@@ -574,7 +594,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     const args = this.buildArgs(model, prompt, config);
     const timeoutMs =
       (config.providerConfig?.timeoutMs as number) || CLI_TIMEOUT_MS;
-    const result = await runCliPrompt([cliBin(), ...args], {
+    const result = await runCliPrompt([...(await cliCommand()), ...args], {
       cwd: config.workingDirectory || process.cwd(),
       env: await this.spawnEnv(),
       timeoutMs,
@@ -613,7 +633,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     const args = this.buildArgs(model, prompt, config);
-    const proc = Bun.spawn([cliBin(), ...args], {
+    const proc = Bun.spawn([...(await cliCommand()), ...args], {
       // Nothing to read: an inherited stdin could keep the CLI waiting.
       stdin: "ignore",
       stdout: "pipe",
@@ -1356,19 +1376,25 @@ export async function geminiCliReadiness(
       installed: false,
       ready: false,
       message: `${DISPLAY_NAME} CLI not found on PATH or in ~/.bun/bin.`,
-      nextStep:
-        node !== null && node < MIN_NODE_MAJOR
-          ? NODE_STEP
-          : `Run \`vibe ai install gemini\` (or Plugins > Gemini > Prerequisites). By hand: ${INSTALL_HINT}`,
+      nextStep: oldNodeBlocks(node, host)
+        ? NODE_STEP
+        : `Run \`vibe ai install gemini\` (or Plugins > Gemini > Prerequisites). By hand: ${INSTALL_HINT}`,
     };
   }
-  const version = await cliVersion(CLI_COMMAND, host);
+  const launch = (await cliLaunch(CLI_COMMAND, host, {
+    minNode: MIN_NODE,
+  })) ?? {
+    argv: [bin],
+    viaBun: false,
+  };
+  const version = await commandVersion(launch.argv, host);
   if (!version) {
     return {
       installed: true,
       ready: false,
-      message:
-        node !== null && node < MIN_NODE_MAJOR
+      message: launch.viaBun
+        ? `${DISPLAY_NAME} CLI is installed at ${bin} but \`gemini --version\` failed (also on the agent's Bun).`
+        : node !== null && node < MIN_NODE_MAJOR
           ? `${DISPLAY_NAME} CLI is installed but cannot run on Node.js ${node}.`
           : `${DISPLAY_NAME} CLI is installed at ${bin} but \`gemini --version\` failed.`,
       nextStep: NODE_STEP,
@@ -1378,16 +1404,20 @@ export async function geminiCliReadiness(
     installed: true,
     ready: true,
     version,
-    message: `${DISPLAY_NAME} CLI ${version}`,
+    message: `${DISPLAY_NAME} CLI ${shortVersion(version)}${launch.viaBun ? ` (runs on the agent's Bun: Node.js ${MIN_NODE_MAJOR} or newer was not found)` : ""}`,
   };
 }
 
-/** Install the Gemini CLI, refusing early (with the fix) on an old Node.js. */
+/**
+ * Install the Gemini CLI. On an old Node.js it is refused early (with the
+ * fix) only where that Node.js would run it; elsewhere it runs on the
+ * agent's Bun.
+ */
 export async function installGeminiCli(
   host: VendorCliEnv = hostEnv(),
 ): Promise<InstallOutcome> {
   const node = await nodeMajor(host);
-  if (node !== null && node < MIN_NODE_MAJOR) {
+  if (oldNodeBlocks(node, host)) {
     return {
       ok: false,
       message: `This machine has Node.js ${node}; the Gemini CLI needs Node.js ${MIN_NODE_MAJOR} or newer (on Node ${node} it crashes with "File is not defined").`,

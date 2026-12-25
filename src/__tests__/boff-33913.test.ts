@@ -32,9 +32,17 @@ function host(opts: {
   node?: string | null;
   installOk?: boolean;
   calls?: string[][];
+  platform?: NodeJS.Platform;
+  nodeScript?: boolean;
 }): VendorCliEnv {
+  const script =
+    "/home/u/.bun/install/global/node_modules/@google/gemini-cli/bundle/gemini.js";
   return {
-    platform: "linux",
+    platform: opts.platform ?? "linux",
+    realPath: (p: string) =>
+      opts.nodeScript && p === "/bin/gemini" ? script : p,
+    readHead: (p: string) =>
+      opts.nodeScript && p === script ? "#!/usr/bin/env node\n" : null,
     env: { PATH: "/bin" },
     home: "/home/u",
     exists: (p: string) =>
@@ -47,7 +55,7 @@ function host(opts: {
         return opts.node
           ? { exitCode: 0, stdout: opts.node, stderr: "" }
           : { exitCode: null, stdout: "", stderr: "ENOENT" };
-      if (cmd[0] === "/bin/gemini")
+      if (cmd[0] === "/bin/gemini" || cmd[1] === script)
         return opts.gemini
           ? { exitCode: 0, stdout: opts.gemini, stderr: "" }
           : {
@@ -102,18 +110,54 @@ describe("geminiCliReadiness", () => {
     expect(r.installed).toBe(false);
     expect(r.nextStep).toContain("vibe ai install gemini");
     expect(
-      (await geminiCliReadiness(host({ node: "v18.0.0" }))).nextStep,
+      (await geminiCliReadiness(host({ node: "v18.0.0", platform: "win32" })))
+        .nextStep,
     ).toContain("Node.js 20");
+    expect(
+      (await geminiCliReadiness(host({ node: "v18.0.0" }))).nextStep,
+    ).toContain("vibe ai install gemini");
+  });
+
+  it("runs the CLI on the agent's Bun where Node.js is missing or old", async () => {
+    for (const node of [null, "v18.19.1"]) {
+      const calls: string[][] = [];
+      const r = await geminiCliReadiness(
+        host({ gemini: "0.74.1", node, nodeScript: true, calls }),
+      );
+      expect(r).toMatchObject({ installed: true, ready: true });
+      expect(r.message).toBe(
+        "Google Gemini CLI 0.74.1 (runs on the agent's Bun: Node.js 20 or newer was not found)",
+      );
+      expect(calls.some((c) => c[0] === "/opt/agent/bun")).toBe(true);
+    }
+    const onNode = await geminiCliReadiness(
+      host({ gemini: "0.74.1", node: "v22.1.0", nodeScript: true }),
+    );
+    expect(onNode.message).toBe("Google Gemini CLI 0.74.1");
+    const broken = await geminiCliReadiness(
+      host({ gemini: null, nodeScript: true }),
+    );
+    expect(broken.message).toContain("also on the agent's Bun");
   });
 });
 
 describe("installGeminiCli", () => {
-  it("refuses on Node 18 with the cause", async () => {
+  it("refuses on Node 18 with the cause where Node.js would run it", async () => {
     const calls: string[][] = [];
-    const r = await installGeminiCli(host({ node: "v18.19.0", calls }));
+    const r = await installGeminiCli(
+      host({ node: "v18.19.0", calls, platform: "win32" }),
+    );
     expect(r.ok).toBe(false);
     expect(r.message).toContain("File is not defined");
     expect(calls.some((c) => c.includes("@google/gemini-cli"))).toBe(false);
+  });
+
+  it("installs on Node 18 on Linux, where it runs on the agent's Bun", async () => {
+    const calls: string[][] = [];
+    expect((await installGeminiCli(host({ node: "v18.19.0", calls }))).ok).toBe(
+      true,
+    );
+    expect(calls.some((c) => c.includes("@google/gemini-cli"))).toBe(true);
   });
 
   it("installs the npm package on a current Node", async () => {
