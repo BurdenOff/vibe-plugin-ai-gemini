@@ -614,6 +614,8 @@ class GeminiCliAdapter implements ProviderAdapter {
   }> {
     const args = this.buildArgs(model, prompt, config);
     const proc = Bun.spawn([cliBin(), ...args], {
+      // Nothing to read: an inherited stdin could keep the CLI waiting.
+      stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
