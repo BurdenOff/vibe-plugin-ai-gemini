@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
@@ -302,6 +303,9 @@ const INSTALL_HINT =
 const NODE_STEP =
   "The Gemini CLI needs Node.js 20 or newer: install it from https://nodejs.org (or with nvm), then run `vibe ai install gemini` again.";
 
+const SIGN_IN_STEP =
+  "Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google.";
+
 /** Known CLI failure causes and what to do (BOFF-33913). */
 const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
@@ -312,8 +316,7 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match:
       /GEMINI_API_KEY|auth(entication)? method|login with google|not authenticated|API key not valid|\b401\b|\b403\b/i,
-    nextStep:
-      "Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google.",
+    nextStep: SIGN_IN_STEP,
   },
   {
     match: /could not be started|not found in \$PATH|ENOENT/i,
@@ -871,8 +874,12 @@ class GeminiProvider implements AIAgentProvider {
     message: string;
     nextStep?: string;
   }> {
-    const cli = await geminiCliReadiness();
     const apiKey = await this.resolveApiKey().catch(() => undefined);
+    // A key from the agent config bag is handed to the CLI too (spawnEnv),
+    // so it counts as a sign-in for the CLI as well.
+    const cli = await geminiCliReadiness(hostEnv(), {
+      signedIn: Boolean(apiKey),
+    });
     if (apiKey && !cli.ready) {
       return {
         installed: true,
@@ -1368,6 +1375,7 @@ export interface GeminiCliReadiness {
 
 export async function geminiCliReadiness(
   host: VendorCliEnv = hostEnv(),
+  opts: { signedIn?: boolean } = {},
 ): Promise<GeminiCliReadiness> {
   const bin = resolveCli(CLI_COMMAND, host);
   const node = await nodeMajor(host);
@@ -1400,12 +1408,92 @@ export async function geminiCliReadiness(
       nextStep: NODE_STEP,
     };
   }
+  if (!opts.signedIn && !geminiSignInSource(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version,
+      message: `${DISPLAY_NAME} CLI ${shortVersion(version)} is installed but not signed in.`,
+      nextStep: SIGN_IN_STEP,
+    };
+  }
   return {
     installed: true,
     ready: true,
     version,
     message: `${DISPLAY_NAME} CLI ${shortVersion(version)}${launch.viaBun ? ` (runs on the agent's Bun: Node.js ${MIN_NODE_MAJOR} or newer was not found)` : ""}`,
   };
+}
+
+/** Environment variables the Gemini CLI signs in with (non-interactive). */
+const SIGN_IN_ENV_KEYS = ["GEMINI_API_KEY", "GOOGLE_API_KEY"];
+const SIGN_IN_ENV_FLAGS = [
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GOOGLE_GENAI_USE_GCA",
+  "CLOUD_SHELL",
+];
+/** Auth types in settings.json that need no stored token or key. */
+const SELF_CONTAINED_AUTH_TYPES = new Set([
+  "cloud-shell",
+  "compute-default-credentials",
+]);
+
+function envFileHasKey(text: string | null): boolean {
+  if (!text) return false;
+  return text
+    .split(/\r?\n/)
+    .some((line) =>
+      /^\s*(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*["']?[^\s"'#]/.test(
+        line,
+      ),
+    );
+}
+
+function settingsAuthType(text: string | null): string | null {
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") return null;
+    const settings = parsed as {
+      selectedAuthType?: unknown;
+      security?: { auth?: { selectedType?: unknown } };
+    };
+    const type =
+      settings.security?.auth?.selectedType ?? settings.selectedAuthType;
+    return typeof type === "string" ? type : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where the Gemini CLI would find a sign-in, or null when it has none and
+ * would stop with "Please set an Auth method". Checks the same places the
+ * CLI does: its environment variables, `~/.gemini/.env` and `~/.env`, a
+ * Google sign-in (`~/.gemini/oauth_creds.json`), and the auth type in
+ * `~/.gemini/settings.json`. `GEMINI_CLI_HOME` moves the `.gemini` folder.
+ */
+export function geminiSignInSource(host: VendorCliEnv): string | null {
+  for (const key of SIGN_IN_ENV_KEYS) {
+    if (host.env[key]?.trim()) return key;
+  }
+  for (const flag of SIGN_IN_ENV_FLAGS) {
+    if (/^(true|1)$/i.test(host.env[flag]?.trim() ?? "")) return flag;
+  }
+  const geminiDir = join(
+    host.env.GEMINI_CLI_HOME?.trim() || host.home,
+    ".gemini",
+  );
+  const read = host.readText ?? (() => null);
+  for (const envFile of [join(geminiDir, ".env"), join(host.home, ".env")]) {
+    if (envFileHasKey(read(envFile))) return envFile;
+  }
+  const oauth = join(geminiDir, "oauth_creds.json");
+  if (host.exists(oauth)) return oauth;
+  const settings = join(geminiDir, "settings.json");
+  const type = settingsAuthType(read(settings));
+  if (type && SELF_CONTAINED_AUTH_TYPES.has(type)) return settings;
+  return null;
 }
 
 /**

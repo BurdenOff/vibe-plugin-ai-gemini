@@ -23,6 +23,7 @@ const {
   createPrereqsRoutes,
   geminiCliArgs,
   geminiCliReadiness,
+  geminiSignInSource,
   installGeminiCli,
 } = await import("../index.js");
 
@@ -34,6 +35,10 @@ function host(opts: {
   calls?: string[][];
   platform?: NodeJS.Platform;
   nodeScript?: boolean;
+  /** Environment; the default carries GEMINI_API_KEY (signed in). */
+  env?: Record<string, string>;
+  /** Files by path, for the sign-in checks. */
+  files?: Record<string, string>;
 }): VendorCliEnv {
   const script =
     "/home/u/.bun/install/global/node_modules/@google/gemini-cli/bundle/gemini.js";
@@ -43,9 +48,11 @@ function host(opts: {
       opts.nodeScript && p === "/bin/gemini" ? script : p,
     readHead: (p: string) =>
       opts.nodeScript && p === script ? "#!/usr/bin/env node\n" : null,
-    env: { PATH: "/bin" },
+    env: opts.env ?? { PATH: "/bin", GEMINI_API_KEY: "test-key" },
     home: "/home/u",
+    readText: (p: string) => opts.files?.[p] ?? null,
     exists: (p: string) =>
+      opts.files?.[p] !== undefined ||
       (p === "/bin/gemini" && opts.gemini !== undefined) ||
       (p === "/bin/node" && Boolean(opts.node)),
     execPath: "/opt/agent/bun",
@@ -138,6 +145,88 @@ describe("geminiCliReadiness", () => {
       host({ gemini: null, nodeScript: true }),
     );
     expect(broken.message).toContain("also on the agent's Bun");
+  });
+});
+
+describe("gemini sign-in readiness", () => {
+  const signedOut = (extra: Parameters<typeof host>[0] = {}) =>
+    host({
+      gemini: "0.74.1",
+      node: "v22.1.0",
+      env: { PATH: "/bin" },
+      ...extra,
+    });
+
+  it("is not ready without any sign-in, and says how to sign in", async () => {
+    const r = await geminiCliReadiness(signedOut());
+    expect(r).toMatchObject({
+      installed: true,
+      ready: false,
+      version: "0.74.1",
+    });
+    expect(r.message).toBe(
+      "Google Gemini CLI 0.74.1 is installed but not signed in.",
+    );
+    expect(r.nextStep).toContain("GEMINI_API_KEY");
+  });
+
+  it("counts a key from the agent config as a sign-in", async () => {
+    expect(
+      await geminiCliReadiness(signedOut(), { signedIn: true }),
+    ).toMatchObject({ ready: true });
+  });
+
+  it("finds the sign-ins the Gemini CLI itself uses", () => {
+    const at = (extra: Parameters<typeof host>[0]) =>
+      geminiSignInSource(signedOut(extra));
+    expect(at({})).toBeNull();
+    expect(at({ env: { GOOGLE_API_KEY: "k" } })).toBe("GOOGLE_API_KEY");
+    expect(at({ env: { GOOGLE_GENAI_USE_VERTEXAI: "true" } })).toBe(
+      "GOOGLE_GENAI_USE_VERTEXAI",
+    );
+    expect(at({ env: { GOOGLE_GENAI_USE_GCA: "false" } })).toBeNull();
+    expect(at({ files: { "/home/u/.gemini/oauth_creds.json": "{}" } })).toBe(
+      "/home/u/.gemini/oauth_creds.json",
+    );
+    expect(
+      at({
+        files: { "/home/u/.gemini/.env": "# c\nexport GEMINI_API_KEY=abc\n" },
+      }),
+    ).toBe("/home/u/.gemini/.env");
+    expect(at({ files: { "/home/u/.env": "GEMINI_API_KEY=\n" } })).toBeNull();
+    expect(
+      at({
+        env: { GEMINI_CLI_HOME: "/data/g" },
+        files: { "/data/g/.gemini/oauth_creds.json": "{}" },
+      }),
+    ).toBe("/data/g/.gemini/oauth_creds.json");
+    expect(
+      at({
+        files: {
+          "/home/u/.gemini/settings.json":
+            '{"security":{"auth":{"selectedType":"compute-default-credentials"}}}',
+        },
+      }),
+    ).toBe("/home/u/.gemini/settings.json");
+    // A Google sign-in chosen but never finished, or a broken file, is no sign-in.
+    expect(
+      at({
+        files: {
+          "/home/u/.gemini/settings.json":
+            '{"security":{"auth":{"selectedType":"oauth-personal"}}}',
+        },
+      }),
+    ).toBeNull();
+    expect(
+      at({ files: { "/home/u/.gemini/settings.json": "{not json" } }),
+    ).toBeNull();
+    expect(
+      at({
+        files: {
+          "/home/u/.gemini/settings.json": '{"selectedAuthType":"cloud-shell"}',
+        },
+      }),
+    ).toBe("/home/u/.gemini/settings.json");
   });
 });
 
