@@ -2,7 +2,7 @@
 
 <!-- VIBECONTROLS_OSS_BODY_START -->
 
-> Google Gemini CLI provider — Gemini Pro 1.5 / 2.0 ready.
+> Google Gemini CLI and SDK provider — Gemini 2.5 Flash (default), Gemini 2.5 Pro and Gemini 2.0 Flash, with your Gemini API key or Google sign-in.
 
 ## Install
 
