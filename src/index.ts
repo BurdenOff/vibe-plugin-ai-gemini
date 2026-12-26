@@ -7,6 +7,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import {
   cliFailureMessage,
@@ -302,6 +303,9 @@ const INSTALL_HINT =
 const NODE_STEP =
   "The Gemini CLI needs Node.js 20 or newer: install it from https://nodejs.org (or with nvm), then run `vibe ai install gemini` again.";
 
+const SIGN_IN_STEP =
+  "Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google or enter a Gemini API key.";
+
 /** Known CLI failure causes and what to do (BOFF-33913). */
 const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
@@ -312,8 +316,7 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
   {
     match:
       /GEMINI_API_KEY|auth(entication)? method|login with google|not authenticated|API key not valid|\b401\b|\b403\b/i,
-    nextStep:
-      "Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google.",
+    nextStep: SIGN_IN_STEP,
   },
   {
     match: /could not be started|not found in \$PATH|ENOENT/i,
@@ -683,7 +686,12 @@ class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    const r = await geminiCliReadiness();
+    // spawnEnv() hands a key from the agent config bag to the CLI as
+    // GEMINI_API_KEY / GOOGLE_API_KEY, so it is a sign-in for CLI mode too.
+    const apiKey = (await this.resolveApiKey().catch(() => undefined))?.trim();
+    const r = await geminiCliReadiness(hostEnv(), {
+      signedIn: Boolean(apiKey),
+    });
     return { ok: r.ready, message: r.message };
   }
 
@@ -871,8 +879,12 @@ class GeminiProvider implements AIAgentProvider {
     message: string;
     nextStep?: string;
   }> {
-    const cli = await geminiCliReadiness();
     const apiKey = await this.resolveApiKey().catch(() => undefined);
+    // A key from the agent config bag is handed to the CLI too (spawnEnv),
+    // so it counts as a sign-in for the CLI as well.
+    const cli = await geminiCliReadiness(hostEnv(), {
+      signedIn: Boolean(apiKey),
+    });
     if (apiKey && !cli.ready) {
       return {
         installed: true,
@@ -1366,7 +1378,36 @@ export interface GeminiCliReadiness {
   nextStep?: string;
 }
 
+/**
+ * Full readiness for the provider picker, `vibe ai list` and the health
+ * check: the CLI is installed and runnable (see geminiCliRunnable) and has a
+ * sign-in. `opts.signedIn` says a key from the agent config is handed to it.
+ */
 export async function geminiCliReadiness(
+  host: VendorCliEnv = hostEnv(),
+  opts: { signedIn?: boolean } = {},
+): Promise<GeminiCliReadiness> {
+  const runnable = await geminiCliRunnable(host);
+  if (!runnable.ready) return runnable;
+  if (!opts.signedIn && !geminiSignInSource(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version: runnable.version,
+      message: `${DISPLAY_NAME} CLI ${shortVersion(runnable.version ?? "")} is installed but not signed in.`,
+      nextStep: SIGN_IN_STEP,
+    };
+  }
+  return runnable;
+}
+
+/**
+ * Install prerequisite state for `/prereqs/status` and `/prereqs/install`:
+ * the CLI is present and answers `--version` on a supported Node.js or on the
+ * agent's Bun. Signing in is not an install step, so it is left out here;
+ * otherwise every prereq run would reinstall a CLI that is only signed out.
+ */
+export async function geminiCliRunnable(
   host: VendorCliEnv = hostEnv(),
 ): Promise<GeminiCliReadiness> {
   const bin = resolveCli(CLI_COMMAND, host);
@@ -1409,6 +1450,118 @@ export async function geminiCliReadiness(
 }
 
 /**
+ * Environment variables the Gemini CLI signs in with (non-interactive).
+ * `GOOGLE_GEMINI_BASE_URL` is the gateway sign-in: the CLI's
+ * `getAuthTypeFromEnv` picks the "gateway" auth type when it is set.
+ */
+const SIGN_IN_ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GEMINI_BASE_URL",
+];
+/** Flags the CLI reads as switched on only when they equal "true". */
+const SIGN_IN_ENV_FLAGS = [
+  "GOOGLE_GENAI_USE_VERTEXAI",
+  "GOOGLE_GENAI_USE_GCA",
+  "CLOUD_SHELL",
+  "GEMINI_CLI_USE_COMPUTE_ADC",
+];
+/** Auth types in settings.json that need no stored token or key. */
+const SELF_CONTAINED_AUTH_TYPES = new Set([
+  "cloud-shell",
+  "compute-default-credentials",
+]);
+/**
+ * Auth type the CLI writes after a key is entered in its own "Use Gemini
+ * API key" dialog. The key itself goes to the system keychain (which this
+ * plugin cannot read), or to `gemini-credentials.json` when there is no
+ * keychain, and headless runs load it from there.
+ */
+const STORED_KEY_AUTH_TYPE = "gemini-api-key";
+/** Auth type of a Google sign-in. */
+const GOOGLE_SIGN_IN_AUTH_TYPE = "oauth-personal";
+/**
+ * The encrypted file the CLI keeps keychain entries in (API key or Google
+ * sign-in) when the machine has no system keychain.
+ */
+const KEYCHAIN_FALLBACK_FILE = "gemini-credentials.json";
+/** Makes the CLI keep a Google sign-in in the keychain, not oauth_creds.json. */
+const ENCRYPTED_STORAGE_FLAG = "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE";
+
+function envFileHasKey(text: string | null): boolean {
+  if (!text) return false;
+  return text
+    .split(/\r?\n/)
+    .some((line) =>
+      /^\s*(?:export\s+)?(?:GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GEMINI_BASE_URL)\s*=\s*["']?[^\s"'#]/.test(
+        line,
+      ),
+    );
+}
+
+function settingsAuthType(text: string | null): string | null {
+  if (!text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object") return null;
+    const settings = parsed as {
+      selectedAuthType?: unknown;
+      security?: { auth?: { selectedType?: unknown } };
+    };
+    const type =
+      settings.security?.auth?.selectedType ?? settings.selectedAuthType;
+    return typeof type === "string" ? type : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where the Gemini CLI would find a sign-in, or null when it has none and
+ * would stop with "Please set an Auth method". Checks the same places the
+ * CLI does: its environment variables (an API key, a gateway URL or a
+ * switched-on auth flag), `~/.gemini/.env` and `~/.env`, a Google sign-in
+ * (`~/.gemini/oauth_creds.json`), the keychain fallback file
+ * (`~/.gemini/gemini-credentials.json`), and the auth type in
+ * `~/.gemini/settings.json`. An API key entered in the CLI's own dialog
+ * lives in the system keychain, which cannot be read from here, so the
+ * "gemini-api-key" auth type the CLI saves with it counts as a sign-in.
+ * `GEMINI_CLI_HOME` moves the `.gemini` folder.
+ */
+export function geminiSignInSource(host: VendorCliEnv): string | null {
+  for (const key of SIGN_IN_ENV_KEYS) {
+    if (host.env[key]?.trim()) return key;
+  }
+  for (const flag of SIGN_IN_ENV_FLAGS) {
+    if (host.env[flag]?.trim() === "true") return flag;
+  }
+  const geminiDir = join(
+    host.env.GEMINI_CLI_HOME?.trim() || host.home,
+    ".gemini",
+  );
+  const read = host.readText ?? (() => null);
+  for (const envFile of [join(geminiDir, ".env"), join(host.home, ".env")]) {
+    if (envFileHasKey(read(envFile))) return envFile;
+  }
+  const oauth = join(geminiDir, "oauth_creds.json");
+  if (host.exists(oauth)) return oauth;
+  const keychainFile = join(geminiDir, KEYCHAIN_FALLBACK_FILE);
+  if (host.exists(keychainFile)) return keychainFile;
+  const settings = join(geminiDir, "settings.json");
+  const type = settingsAuthType(read(settings));
+  if (!type) return null;
+  if (SELF_CONTAINED_AUTH_TYPES.has(type)) return settings;
+  if (type === STORED_KEY_AUTH_TYPE) return settings;
+  if (
+    type === GOOGLE_SIGN_IN_AUTH_TYPE &&
+    host.env[ENCRYPTED_STORAGE_FLAG]?.trim() === "true"
+  ) {
+    return settings;
+  }
+  return null;
+}
+
+/**
  * Install the Gemini CLI. On an old Node.js it is refused early (with the
  * fix) only where that Node.js would run it; elsewhere it runs on the
  * agent's Bun.
@@ -1431,7 +1584,7 @@ export async function installGeminiCli(
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installGeminiCli,
   readiness: () =>
-    GeminiCliReadiness | Promise<GeminiCliReadiness> = geminiCliReadiness,
+    GeminiCliReadiness | Promise<GeminiCliReadiness> = geminiCliRunnable,
 ) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", async () => {
