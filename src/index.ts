@@ -686,7 +686,12 @@ class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    const r = await geminiCliReadiness();
+    // spawnEnv() hands a key from the agent config bag to the CLI as
+    // GEMINI_API_KEY / GOOGLE_API_KEY, so it is a sign-in for CLI mode too.
+    const apiKey = (await this.resolveApiKey().catch(() => undefined))?.trim();
+    const r = await geminiCliReadiness(hostEnv(), {
+      signedIn: Boolean(apiKey),
+    });
     return { ok: r.ready, message: r.message };
   }
 

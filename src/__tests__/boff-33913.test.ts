@@ -7,6 +7,7 @@ import { afterAll, describe, expect, it, mock } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HostServices } from "@vibecontrols/plugin-sdk";
 import type { RunResult, VendorCliEnv } from "../vendor-cli.js";
 
 mock.module("@google/genai", () => {
@@ -496,5 +497,78 @@ describe("CLI failures", () => {
         "echo 'Please set an Auth method in settings.json or GEMINI_API_KEY'; exit 41",
       ),
     ).rejects.toThrow("GEMINI_API_KEY");
+  });
+});
+
+describe("CLI-mode health check", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gemini-33913-health-"));
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  type HealthProvider = {
+    setMode(m: "cli"): void;
+    setHostServices(hs: HostServices): void;
+    healthCheck(): Promise<{ ok: boolean; message?: string }>;
+  };
+
+  /**
+   * Runs healthCheck in CLI mode against a `gemini` on PATH that answers
+   * `--version`, with no key in the environment and an empty HOME (so no
+   * sign-in of the CLI's own), and `configKey` as the key saved in the agent
+   * config bag.
+   */
+  async function health(
+    configKey: string | undefined,
+  ): Promise<{ ok: boolean; message?: string }> {
+    const bin = join(dir, "gemini");
+    writeFileSync(bin, "#!/bin/sh\necho 0.74.1\n");
+    chmodSync(bin, 0o755);
+    const saved = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+    };
+    process.env.PATH = `${dir}:${saved.PATH}`;
+    process.env.HOME = dir;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    try {
+      const provider = createPlugin({ name: "t", dataDir: dir }).providers!
+        .ai! as unknown as HealthProvider;
+      // The plugin shares one provider instance: start each run cold.
+      const internal = provider as unknown as Record<string, unknown>;
+      internal["cachedApiKey"] = undefined;
+      internal["adapter"] = null;
+      internal["currentMode"] = null;
+      provider.setHostServices({
+        logger: {
+          debug: () => {},
+          info: () => {},
+          warn: () => {},
+          error: () => {},
+        },
+        getConfig: (key: string) =>
+          Promise.resolve(key === "GEMINI_API_KEY" ? configKey : undefined),
+      });
+      provider.setMode("cli");
+      return await provider.healthCheck();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
+
+  it("counts a key saved in the agent config, which the CLI is given", async () => {
+    const r = await health("cfg-gemini-key");
+    expect(r.ok).toBe(true);
+    expect(r.message ?? "").not.toContain("not signed in");
+  });
+
+  it("reports not signed in when there is no key and no CLI sign-in", async () => {
+    const r = await health(undefined);
+    expect(r.ok).toBe(false);
+    expect(r.message).toContain("not signed in");
   });
 });
