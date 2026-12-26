@@ -23,6 +23,7 @@ const {
   createPrereqsRoutes,
   geminiCliArgs,
   geminiCliReadiness,
+  geminiCliRunnable,
   geminiSignInSource,
   installGeminiCli,
 } = await import("../index.js");
@@ -382,6 +383,55 @@ describe("prereq routes", () => {
     after = { installed: true, ready: true, message: "ok", nextStep: "" };
     const ok = await call(app, "/prereqs/install", true);
     expect(ok.ok).toBe(true);
+  });
+
+  it("treats an installed CLI that is not signed in as satisfied and does not reinstall it", async () => {
+    const calls: string[][] = [];
+    const signedOut = host({
+      gemini: "0.74.1",
+      node: "v22.11.0",
+      env: { PATH: "/bin" },
+      calls,
+    });
+    // The picker and health check still say "not signed in" ...
+    const readiness = await geminiCliReadiness(signedOut);
+    expect(readiness.ready).toBe(false);
+    expect(readiness.message).toContain("not signed in");
+    // ... but signing in is not an install prerequisite.
+    const runnable = await geminiCliRunnable(signedOut);
+    expect(runnable.ready).toBe(true);
+    expect(runnable.version).toBe("0.74.1");
+
+    let installs = 0;
+    const app = createPrereqsRoutes(
+      () => {
+        installs += 1;
+        return installGeminiCli(signedOut);
+      },
+      () => geminiCliRunnable(signedOut),
+    );
+    const status = await call(app, "/prereqs/status");
+    expect(status.satisfied).toBe(true);
+    expect(status.missing).toEqual([]);
+    const r = await call(app, "/prereqs/install", true);
+    expect(r.ok).toBe(true);
+    expect(installs).toBe(0);
+    expect(calls.some((c) => c.includes("add") || c.includes("install"))).toBe(
+      false,
+    );
+  });
+
+  it("still reports a CLI that is missing as an npm prerequisite", async () => {
+    const missingHost = host({ gemini: undefined, node: "v22.11.0" });
+    const r = await geminiCliRunnable(missingHost);
+    expect(r.installed).toBe(false);
+    expect(r.ready).toBe(false);
+    const app = createPrereqsRoutes(
+      () => ({ ok: false, message: "npm failed", manual: "" }),
+      () => geminiCliRunnable(missingHost),
+    );
+    const status = await call(app, "/prereqs/status");
+    expect(status.satisfied).toBe(false);
   });
 
   it("returns install failures with a manual step", async () => {

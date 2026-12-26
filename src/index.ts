@@ -1373,9 +1373,37 @@ export interface GeminiCliReadiness {
   nextStep?: string;
 }
 
+/**
+ * Full readiness for the provider picker, `vibe ai list` and the health
+ * check: the CLI is installed and runnable (see geminiCliRunnable) and has a
+ * sign-in. `opts.signedIn` says a key from the agent config is handed to it.
+ */
 export async function geminiCliReadiness(
   host: VendorCliEnv = hostEnv(),
   opts: { signedIn?: boolean } = {},
+): Promise<GeminiCliReadiness> {
+  const runnable = await geminiCliRunnable(host);
+  if (!runnable.ready) return runnable;
+  if (!opts.signedIn && !geminiSignInSource(host)) {
+    return {
+      installed: true,
+      ready: false,
+      version: runnable.version,
+      message: `${DISPLAY_NAME} CLI ${shortVersion(runnable.version ?? "")} is installed but not signed in.`,
+      nextStep: SIGN_IN_STEP,
+    };
+  }
+  return runnable;
+}
+
+/**
+ * Install prerequisite state for `/prereqs/status` and `/prereqs/install`:
+ * the CLI is present and answers `--version` on a supported Node.js or on the
+ * agent's Bun. Signing in is not an install step, so it is left out here;
+ * otherwise every prereq run would reinstall a CLI that is only signed out.
+ */
+export async function geminiCliRunnable(
+  host: VendorCliEnv = hostEnv(),
 ): Promise<GeminiCliReadiness> {
   const bin = resolveCli(CLI_COMMAND, host);
   const node = await nodeMajor(host);
@@ -1406,15 +1434,6 @@ export async function geminiCliReadiness(
           ? `${DISPLAY_NAME} CLI is installed but cannot run on Node.js ${node}.`
           : `${DISPLAY_NAME} CLI is installed at ${bin} but \`gemini --version\` failed.`,
       nextStep: NODE_STEP,
-    };
-  }
-  if (!opts.signedIn && !geminiSignInSource(host)) {
-    return {
-      installed: true,
-      ready: false,
-      version,
-      message: `${DISPLAY_NAME} CLI ${shortVersion(version)} is installed but not signed in.`,
-      nextStep: SIGN_IN_STEP,
     };
   }
   return {
@@ -1560,7 +1579,7 @@ export async function installGeminiCli(
 export function createPrereqsRoutes(
   install: () => InstallOutcome | Promise<InstallOutcome> = installGeminiCli,
   readiness: () =>
-    GeminiCliReadiness | Promise<GeminiCliReadiness> = geminiCliReadiness,
+    GeminiCliReadiness | Promise<GeminiCliReadiness> = geminiCliRunnable,
 ) {
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", async () => {
