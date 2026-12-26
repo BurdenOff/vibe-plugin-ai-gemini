@@ -228,6 +228,83 @@ describe("gemini sign-in readiness", () => {
       }),
     ).toBe("/home/u/.gemini/settings.json");
   });
+
+  it("counts an API key entered in the CLI's own dialog", async () => {
+    const at = (extra: Parameters<typeof host>[0]) =>
+      geminiSignInSource(signedOut(extra));
+    const apiKeySettings =
+      '{"security":{"auth":{"selectedType":"gemini-api-key"}}}';
+    // Saved to the system keychain: only the auth type in settings shows it.
+    expect(
+      at({ files: { "/home/u/.gemini/settings.json": apiKeySettings } }),
+    ).toBe("/home/u/.gemini/settings.json");
+    // Saved to the encrypted fallback file when there is no keychain.
+    expect(
+      at({ files: { "/home/u/.gemini/gemini-credentials.json": "x" } }),
+    ).toBe("/home/u/.gemini/gemini-credentials.json");
+    expect(
+      at({
+        env: { GEMINI_CLI_HOME: "/data/g" },
+        files: { "/data/g/.gemini/gemini-credentials.json": "x" },
+      }),
+    ).toBe("/data/g/.gemini/gemini-credentials.json");
+    // The readiness check then reports the CLI as ready.
+    expect(
+      await geminiCliReadiness(
+        signedOut({
+          files: { "/home/u/.gemini/settings.json": apiKeySettings },
+        }),
+      ),
+    ).toMatchObject({ ready: true, version: "0.74.1" });
+  });
+
+  it("counts a Google sign-in kept in the keychain", () => {
+    const files = {
+      "/home/u/.gemini/settings.json":
+        '{"security":{"auth":{"selectedType":"oauth-personal"}}}',
+    };
+    expect(
+      geminiSignInSource(
+        signedOut({
+          env: { GEMINI_FORCE_ENCRYPTED_FILE_STORAGE: "true" },
+          files,
+        }),
+      ),
+    ).toBe("/home/u/.gemini/settings.json");
+    expect(geminiSignInSource(signedOut({ files }))).toBeNull();
+  });
+
+  it("counts the gateway sign-in and compute credentials", async () => {
+    const at = (extra: Parameters<typeof host>[0]) =>
+      geminiSignInSource(signedOut(extra));
+    expect(
+      at({ env: { GOOGLE_GEMINI_BASE_URL: "https://llm.example.com" } }),
+    ).toBe("GOOGLE_GEMINI_BASE_URL");
+    expect(at({ env: { GOOGLE_GEMINI_BASE_URL: "  " } })).toBeNull();
+    expect(
+      at({
+        files: {
+          "/home/u/.gemini/.env":
+            "GOOGLE_GEMINI_BASE_URL=https://llm.example.com\n",
+        },
+      }),
+    ).toBe("/home/u/.gemini/.env");
+    expect(at({ env: { GEMINI_CLI_USE_COMPUTE_ADC: "true" } })).toBe(
+      "GEMINI_CLI_USE_COMPUTE_ADC",
+    );
+    // The CLI switches these flags on only for the exact value "true".
+    expect(at({ env: { GOOGLE_GENAI_USE_VERTEXAI: "1" } })).toBeNull();
+    expect(
+      await geminiCliReadiness(
+        signedOut({
+          env: {
+            PATH: "/bin",
+            GOOGLE_GEMINI_BASE_URL: "https://llm.example.com",
+          },
+        }),
+      ),
+    ).toMatchObject({ ready: true });
+  });
 });
 
 describe("installGeminiCli", () => {
