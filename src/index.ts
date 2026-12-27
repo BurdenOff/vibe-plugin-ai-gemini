@@ -325,6 +325,36 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
   },
 ];
 
+/**
+ * The Gemini CLI prints a refused API key deep inside a stack trace, so the
+ * last lines of its output (what `cliFailureMessage` shows) are stack frames.
+ * Put the cause in front when the output names it (BOFF-33913).
+ */
+export function geminiFailureMessage(
+  result: {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+  },
+  timeoutMs?: number,
+): string {
+  const message = cliFailureMessage(
+    DISPLAY_NAME,
+    result,
+    CLI_ERROR_HINTS,
+    timeoutMs,
+  );
+  const output = `${result.stderr}\n${result.stdout}`;
+  if (/API key not valid|API_KEY_INVALID/i.test(output)) {
+    return `Google refused the Gemini API key (API key not valid).\n${message}`;
+  }
+  if (/PERMISSION_DENIED|API key expired|API_KEY_EXPIRED/i.test(output)) {
+    return `Google refused the Gemini API key (expired or not allowed for the Gemini API).\n${message}`;
+  }
+  return message;
+}
+
 const KNOWN_MODELS: AIModelInfo[] = [
   {
     id: "gemini-2.5-flash",
@@ -607,9 +637,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     // A non-zero exit is an error even with output (sign-in prompts and
     // Node.js crashes used to come back as the answer).
     if (exitCode !== 0 || result.timedOut) {
-      throw new Error(
-        cliFailureMessage(DISPLAY_NAME, result, CLI_ERROR_HINTS, timeoutMs),
-      );
+      throw new Error(geminiFailureMessage(result, timeoutMs));
     }
 
     const content = stdout.trim() || stderr.trim();
@@ -665,11 +693,12 @@ class GeminiCliAdapter implements ProviderAdapter {
     if (exitCode !== 0) {
       const stderr = await new Response(proc.stderr).text();
       throw new Error(
-        cliFailureMessage(
-          DISPLAY_NAME,
-          { exitCode, stdout: fullContent, stderr, timedOut: false },
-          CLI_ERROR_HINTS,
-        ),
+        geminiFailureMessage({
+          exitCode,
+          stdout: fullContent,
+          stderr,
+          timedOut: false,
+        }),
       );
     }
     onChunk({ type: "done", content: "" });
@@ -709,9 +738,16 @@ class GeminiCliAdapter implements ProviderAdapter {
 }
 
 /**
- * Headless Gemini CLI arguments. `-p` runs one prompt and exits; a bare
+ * Headless Gemini CLI arguments. `--prompt` runs one prompt and exits; a bare
  * positional (the old `prompt <text>`) starts the interactive UI instead.
  * `--skip-trust` stops the folder-trust question in an unattended run.
+ *
+ * The prompt is passed as `--prompt=<text>`, not as `-p <text>`: from the
+ * second message on, the prompt starts with the conversation context
+ * (`--- Context (...) ---`), and the CLI's argument parser reads a separate
+ * value that starts with a dash as another option. It then stopped with
+ * "Not enough arguments following: p" and the usage text, so every second
+ * message of a CLI session failed (BOFF-33913).
  */
 export function geminiCliArgs(
   model: string,
@@ -722,8 +758,7 @@ export function geminiCliArgs(
     "--skip-trust",
     ...(model && model !== "default" ? ["--model", model] : []),
     ...permissionFlags(mode),
-    "-p",
-    prompt,
+    `--prompt=${prompt}`,
   ];
 }
 

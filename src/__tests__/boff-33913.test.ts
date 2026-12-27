@@ -23,6 +23,7 @@ const {
   createPlugin,
   createPrereqsRoutes,
   geminiCliArgs,
+  geminiFailureMessage,
   geminiCliReadiness,
   geminiCliRunnable,
   geminiSignInSource,
@@ -87,10 +88,48 @@ describe("geminiCliArgs", () => {
       "gemini-2.5-pro",
       "--approval-mode",
       "plan",
-      "-p",
-      "hi",
+      "--prompt=hi",
     ]);
     expect(geminiCliArgs("default", "hi", undefined)).not.toContain("--model");
+  });
+
+  it("keeps a prompt that starts with dashes as one value (second message of a session)", () => {
+    const prompt =
+      "--- Context (conversation): ---\nuser: hi\n\nWhat did I say?";
+    const args = geminiCliArgs("gemini-2.5-flash", prompt, "acceptEdits");
+    expect(args).not.toContain("-p");
+    expect(args).not.toContain(prompt);
+    expect(args.at(-1)).toBe(`--prompt=${prompt}`);
+  });
+});
+
+describe("geminiFailureMessage", () => {
+  const failed = (stderr: string) => ({
+    exitCode: 1,
+    stdout: "",
+    stderr,
+    timedOut: false,
+  });
+
+  it("names a refused API key before the stack trace, with the next step", () => {
+    const msg = geminiFailureMessage(
+      failed(
+        '_ApiError: {"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}\n    at a (x.js:1)\n    at b (x.js:2)\n    at c (x.js:3)\n    at d (x.js:4)\n    at e (x.js:5)\n    at f (x.js:6)',
+      ),
+    );
+    expect(msg.split("\n")[0]).toBe(
+      "Google refused the Gemini API key (API key not valid).",
+    );
+    expect(msg).toContain("exited with code 1");
+    expect(msg).toContain("Next step:");
+    expect(msg).toContain("GEMINI_API_KEY");
+  });
+
+  it("leaves other failures as they were", () => {
+    const msg = geminiFailureMessage(
+      failed("Not enough arguments following: p"),
+    );
+    expect(msg.startsWith("Google Gemini exited with code 1.")).toBe(true);
   });
 });
 
