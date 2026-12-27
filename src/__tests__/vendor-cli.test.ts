@@ -349,6 +349,21 @@ describe("runCliPrompt / cliFailureMessage / stripAnsi", () => {
     expect(eof.stdout.trim()).toBe("eof");
   });
 
+  it("hands input on stdin and then end-of-input, not in the arguments (BOFF-36239)", async () => {
+    const res = await runCliPrompt(
+      [
+        "bun",
+        "-e",
+        "let t = ''; for await (const c of process.stdin) t += c; process.stdout.write(JSON.stringify({ argv: process.argv.slice(1), t }))",
+      ],
+      { input: "--- Context ---\nprompt-36239" },
+    );
+    expect(res.exitCode).toBe(0);
+    const out = JSON.parse(res.stdout) as { argv: string[]; t: string };
+    expect(out.t).toBe("--- Context ---\nprompt-36239");
+    expect(JSON.stringify(out.argv)).not.toContain("prompt-36239");
+  });
+
   it("kills a CLI that ignores SIGTERM", async () => {
     const started = Date.now();
     const res = await runCliPrompt(

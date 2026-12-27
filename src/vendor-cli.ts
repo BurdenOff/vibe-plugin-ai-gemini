@@ -110,8 +110,10 @@ interface SpawnedRun extends RunResult {
 }
 
 /**
- * Spawn a command with stdin closed and collect its output without blocking
- * the event loop. A command that outlives `timeoutMs` gets SIGTERM, then
+ * Spawn a command and collect its output without blocking the event loop.
+ * Stdin is closed, or holds exactly `input` and then end-of-input when one is
+ * given (a prompt goes there instead of onto the command line, where every
+ * local user could read it in the process list, BOFF-36239). A command that outlives `timeoutMs` gets SIGTERM, then
  * SIGKILL after `KILL_GRACE_MS`. Throws only when it cannot be started.
  */
 async function spawnAndCollect(
@@ -120,10 +122,14 @@ async function spawnAndCollect(
     cwd?: string;
     timeoutMs: number;
     env?: Record<string, string | undefined>;
+    input?: string;
   },
 ): Promise<SpawnedRun> {
   const proc = Bun.spawn(cmd, {
-    stdin: "ignore",
+    stdin:
+      opts.input === undefined
+        ? "ignore"
+        : new TextEncoder().encode(opts.input),
     stdout: "pipe",
     stderr: "pipe",
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
@@ -570,8 +576,9 @@ export interface CliPromptResult {
 }
 
 /**
- * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
- * question (sign-in, "open the browser?") gets end-of-input instead of
+ * Run a one-shot CLI prompt. Stdin holds only `input` (the prompt, when the
+ * CLI reads it from there) and then end-of-input, so a CLI that stops to ask
+ * a question (sign-in, "open the browser?") gets end-of-input instead of
  * waiting until the timeout; a run that still hangs is stopped and reported.
  */
 export async function runCliPrompt(
@@ -580,6 +587,7 @@ export async function runCliPrompt(
     cwd?: string;
     timeoutMs?: number;
     env?: Record<string, string | undefined>;
+    input?: string;
   } = {},
 ): Promise<CliPromptResult> {
   try {
@@ -587,6 +595,7 @@ export async function runCliPrompt(
       timeoutMs: opts.timeoutMs ?? 300_000,
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
     });
   } catch (err) {
     return {

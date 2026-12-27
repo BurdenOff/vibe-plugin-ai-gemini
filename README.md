@@ -24,6 +24,12 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+## Privacy of prompts in CLI mode
+
+In CLI mode the plugin hands the prompt, including the conversation context from the second message on, to the Gemini CLI on standard input. It never puts the prompt on the command line, so other users of the same machine cannot read it in the process list (`ps`, `/proc/<pid>/cmdline`). The CLI reads up to 8 MB of input this way.
+
+One limitation remains in the CLI itself: when you turn on the Gemini CLI's own sandbox (`GEMINI_SANDBOX` or the `sandbox` setting), the CLI passes the input to the sandbox process as a `--prompt` argument. The plugin never turns the sandbox on.
+
 ## Models
 
 With a Gemini API key, the model picker shows the chat models that key can

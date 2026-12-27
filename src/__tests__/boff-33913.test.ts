@@ -1,10 +1,17 @@
 /**
- * BOFF-33913: the Gemini CLI provider runs headless with `-p`, checks the
+ * BOFF-33913: the Gemini CLI provider runs headless (prompt on stdin since
+ * BOFF-36239), checks the
  * Node.js version the CLI needs, and turns CLI failures into errors with a
  * next step instead of returning them as the model's answer.
  */
 import { afterAll, describe, expect, it, mock } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostServices } from "@vibecontrols/plugin-sdk";
@@ -81,25 +88,22 @@ function host(opts: {
 }
 
 describe("geminiCliArgs", () => {
-  it("runs one headless prompt", () => {
-    expect(geminiCliArgs("gemini-2.5-pro", "hi", "plan")).toEqual([
+  it("runs one headless prompt without the prompt in the arguments", () => {
+    expect(geminiCliArgs("gemini-2.5-pro", "plan")).toEqual([
       "--skip-trust",
       "--model",
       "gemini-2.5-pro",
       "--approval-mode",
       "plan",
-      "--prompt=hi",
     ]);
-    expect(geminiCliArgs("default", "hi", undefined)).not.toContain("--model");
+    expect(geminiCliArgs("default", undefined)).not.toContain("--model");
   });
 
-  it("keeps a prompt that starts with dashes as one value (second message of a session)", () => {
-    const prompt =
-      "--- Context (conversation): ---\nuser: hi\n\nWhat did I say?";
-    const args = geminiCliArgs("gemini-2.5-flash", prompt, "acceptEdits");
-    expect(args).not.toContain("-p");
-    expect(args).not.toContain(prompt);
-    expect(args.at(-1)).toBe(`--prompt=${prompt}`);
+  it("has no prompt flag at all: the prompt goes on stdin (BOFF-36239)", () => {
+    const args = geminiCliArgs("gemini-2.5-flash", "acceptEdits");
+    expect(args.some((a) => a === "-p" || a.startsWith("--prompt"))).toBe(
+      false,
+    );
   });
 });
 
@@ -489,7 +493,10 @@ describe("CLI failures", () => {
   const dir = mkdtempSync(join(tmpdir(), "gemini-33913-"));
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-  async function send(script: string): Promise<{ content: string }> {
+  async function send(
+    script: string,
+    prompt = "hi",
+  ): Promise<{ content: string }> {
     const bin = join(dir, "gemini");
     writeFileSync(bin, `#!/bin/sh\n${script}\n`);
     chmodSync(bin, 0o755);
@@ -511,7 +518,7 @@ describe("CLI failures", () => {
         agentType: "gemini",
         workingDirectory: dir,
       });
-      return await provider.sendPrompt(s.id, "hi");
+      return await provider.sendPrompt(s.id, prompt);
     } finally {
       process.env.PATH = savedPath;
       if (savedKeys[0] !== undefined) process.env.GEMINI_API_KEY = savedKeys[0];
@@ -522,6 +529,22 @@ describe("CLI failures", () => {
   it("returns the answer of a headless run", async () => {
     const r = await send('[ "$1" = "--skip-trust" ] && echo answer');
     expect(r.content).toBe("answer");
+  });
+
+  it("passes the prompt on stdin, never in the argument list (BOFF-36239)", async () => {
+    const argsFile = join(dir, "args.txt");
+    const stdinFile = join(dir, "stdin.txt");
+    const r = await send(
+      `printf '%s\\n' "$@" > '${argsFile}'; cat > '${stdinFile}'; echo answer`,
+      "--- Context ---\nsecret-prompt-36239",
+    );
+    expect(r.content).toBe("answer");
+    const args = readFileSync(argsFile, "utf8");
+    expect(args).not.toContain("secret-prompt-36239");
+    expect(args).not.toContain("--prompt");
+    expect(readFileSync(stdinFile, "utf8")).toContain(
+      "--- Context ---\nsecret-prompt-36239",
+    );
   });
 
   it("raises the Node.js crash with the fix", async () => {

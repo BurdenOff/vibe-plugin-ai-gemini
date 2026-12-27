@@ -772,13 +772,15 @@ class GeminiCliAdapter implements ProviderAdapter {
     outputTokens: number;
     metadata?: Record<string, unknown>;
   }> {
-    const args = this.buildArgs(model, prompt, config);
+    const args = this.buildArgs(config, model);
     const timeoutMs =
       (config.providerConfig?.timeoutMs as number) || CLI_TIMEOUT_MS;
     const result = await runCliPrompt([...(await cliCommand()), ...args], {
       cwd: config.workingDirectory || process.cwd(),
       env: await this.spawnEnv(),
       timeoutMs,
+      // The prompt goes on stdin, never into the argument list (BOFF-36239).
+      input: prompt,
     });
     const { stdout, stderr, exitCode } = result;
 
@@ -811,10 +813,12 @@ class GeminiCliAdapter implements ProviderAdapter {
     outputTokens: number;
     metadata?: Record<string, unknown>;
   }> {
-    const args = this.buildArgs(model, prompt, config);
+    const args = this.buildArgs(config, model);
     const proc = Bun.spawn([...(await cliCommand()), ...args], {
-      // Nothing to read: an inherited stdin could keep the CLI waiting.
-      stdin: "ignore",
+      // Only the prompt and then end-of-input: an inherited stdin could keep
+      // the CLI waiting, and a prompt in the argument list is readable by
+      // every local user in the process list (BOFF-36239).
+      stdin: new TextEncoder().encode(prompt),
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
@@ -876,37 +880,37 @@ class GeminiCliAdapter implements ProviderAdapter {
     return [...KNOWN_MODELS];
   }
 
-  private buildArgs(
-    model: string,
-    prompt: string,
-    config: AISessionConfig,
-  ): string[] {
-    return geminiCliArgs(model, prompt, config.permissionMode);
+  private buildArgs(config: AISessionConfig, model: string): string[] {
+    return geminiCliArgs(model, config.permissionMode);
   }
 }
 
 /**
- * Headless Gemini CLI arguments. `--prompt` runs one prompt and exits; a bare
- * positional (the old `prompt <text>`) starts the interactive UI instead.
- * `--skip-trust` stops the folder-trust question in an unattended run.
+ * Headless Gemini CLI arguments. The prompt is not among them: it goes on
+ * stdin (BOFF-36239). A prompt in the argument list, as `--prompt=<text>`
+ * before, is readable by every local user in the process list (`ps`,
+ * `/proc/<pid>/cmdline`) while the CLI runs, and from the second message on
+ * it holds the whole conversation context.
  *
- * The prompt is passed as `--prompt=<text>`, not as `-p <text>`: from the
- * second message on, the prompt starts with the conversation context
- * (`--- Context (...) ---`), and the CLI's argument parser reads a separate
- * value that starts with a dash as another option. It then stopped with
- * "Not enough arguments following: p" and the usage text, so every second
- * message of a CLI session failed (BOFF-33913).
+ * With stdin not a terminal the CLI runs one prompt and exits (it reads all
+ * of stdin as the prompt, up to 8 MB), so no `--prompt` flag is needed; a
+ * separate `-p <text>` value that starts with dashes, as the context does,
+ * also used to stop the CLI with "Not enough arguments following: p"
+ * (BOFF-33913), which stdin avoids as well. `--skip-trust` stops the
+ * folder-trust question in an unattended run.
+ *
+ * Limitation: in the CLI's own sandbox mode (GEMINI_SANDBOX or the `sandbox`
+ * setting, which this plugin never turns on) the CLI itself hands stdin to
+ * the sandbox process as a `--prompt` argument.
  */
 export function geminiCliArgs(
   model: string,
-  prompt: string,
   mode: PermissionMode | undefined,
 ): string[] {
   return [
     "--skip-trust",
     ...(model && model !== "default" ? ["--model", model] : []),
     ...permissionFlags(mode),
-    `--prompt=${prompt}`,
   ];
 }
 
