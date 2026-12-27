@@ -28,6 +28,10 @@ const entries = [
   { name: "models/gemini-4-live", supportedActions: ["bidiGenerateContent"] },
   { name: "models/gemini-embedding-2", supportedActions: ["embedContent"] },
   { name: "models/imagen-5", supportedActions: ["predict"] },
+  {
+    name: "models/gemini-omni-1.2-flash",
+    supportedActions: ["generateContent"],
+  },
   { name: "models/gemini-future-9", supportedActions: ["generateContent"] },
   { name: "models/gemini-helium", supportedActions: ["generateContent"] },
 ];

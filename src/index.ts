@@ -450,10 +450,11 @@ export interface GeminiModelEntry {
 
 /**
  * Model codes a text chat cannot use: image, speech, live/audio,
- * transcription and embedding models, and other media models.
+ * transcription and embedding models, and other media models (Gemini Omni
+ * makes video, Genie makes worlds).
  */
 const NON_CHAT_MODEL =
-  /(image|tts|live|audio|transcribe|embedding|embed|aqa|imagen|veo|lyria|banana|robotics|computer-use)/i;
+  /(image|tts|live|audio|transcribe|embedding|embed|aqa|imagen|veo|lyria|banana|omni|genie|robotics|computer-use)/i;
 
 /** How long a model list from the Gemini API is reused. */
 const MODEL_LIST_TTL_MS = 10 * 60_000;
