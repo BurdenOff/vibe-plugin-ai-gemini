@@ -110,8 +110,11 @@ interface SpawnedRun extends RunResult {
 }
 
 /**
- * Spawn a command with stdin closed and collect its output without blocking
- * the event loop. A command that outlives `timeoutMs` gets SIGTERM, then
+ * Spawn a command and collect its output without blocking the event loop.
+ * Stdin is closed, or holds exactly `input` and then end-of-input when one is
+ * given (a prompt goes there instead of onto the command line, where every
+ * local user could read it in the process list, BOFF-36239). A command that
+ * outlives `timeoutMs`, or whose `signal` is aborted, gets SIGTERM, then
  * SIGKILL after `KILL_GRACE_MS`. Throws only when it cannot be started.
  */
 async function spawnAndCollect(
@@ -120,10 +123,15 @@ async function spawnAndCollect(
     cwd?: string;
     timeoutMs: number;
     env?: Record<string, string | undefined>;
+    input?: string;
+    signal?: AbortSignal;
   },
 ): Promise<SpawnedRun> {
   const proc = Bun.spawn(cmd, {
-    stdin: "ignore",
+    stdin:
+      opts.input === undefined
+        ? "ignore"
+        : new TextEncoder().encode(opts.input),
     stdout: "pipe",
     stderr: "pipe",
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
@@ -132,12 +140,21 @@ async function spawnAndCollect(
   let timedOut = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
-  const timer = setTimeout(() => {
-    timedOut = true;
+  const stopProcess = (): void => {
     proc.kill("SIGTERM");
     // A CLI that ignores SIGTERM would otherwise keep the caller waiting.
-    killTimer = setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+    killTimer ??= setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    stopProcess();
   }, opts.timeoutMs);
+  // A cancelled request (Stop in the app, a deleted session, a stopped
+  // plugin) ends the CLI as well, so no process keeps running, and possibly
+  // editing files, after nobody waits for its answer.
+  const onAbort = (): void => stopProcess();
+  if (opts.signal?.aborted) onAbort();
+  else opts.signal?.addEventListener("abort", onAbort, { once: true });
   const drained = proc.exited.then(
     () =>
       new Promise<void>((resolve) => {
@@ -154,6 +171,7 @@ async function spawnAndCollect(
     return { exitCode, stdout, stderr, timedOut: timedOut && exitCode !== 0 };
   } finally {
     clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onAbort);
     if (killTimer) clearTimeout(killTimer);
     if (drainTimer) clearTimeout(drainTimer);
   }
@@ -570,8 +588,9 @@ export interface CliPromptResult {
 }
 
 /**
- * Run a one-shot CLI prompt. Stdin is closed, so a CLI that stops to ask a
- * question (sign-in, "open the browser?") gets end-of-input instead of
+ * Run a one-shot CLI prompt. Stdin holds only `input` (the prompt, when the
+ * CLI reads it from there) and then end-of-input, so a CLI that stops to ask
+ * a question (sign-in, "open the browser?") gets end-of-input instead of
  * waiting until the timeout; a run that still hangs is stopped and reported.
  */
 export async function runCliPrompt(
@@ -580,6 +599,9 @@ export async function runCliPrompt(
     cwd?: string;
     timeoutMs?: number;
     env?: Record<string, string | undefined>;
+    input?: string;
+    /** Aborting it stops the CLI (SIGTERM, then SIGKILL after a grace). */
+    signal?: AbortSignal;
   } = {},
 ): Promise<CliPromptResult> {
   try {
@@ -587,6 +609,8 @@ export async function runCliPrompt(
       timeoutMs: opts.timeoutMs ?? 300_000,
       ...(opts.cwd ? { cwd: opts.cwd } : {}),
       ...(opts.env ? { env: opts.env } : {}),
+      ...(opts.input !== undefined ? { input: opts.input } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     });
   } catch (err) {
     return {
