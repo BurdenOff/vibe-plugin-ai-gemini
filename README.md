@@ -24,6 +24,19 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+## Models
+
+With a Gemini API key, the model picker shows the chat models that key can
+use, read from the Gemini API (`models.list`) and reused for ten minutes.
+Image, speech, live and embedding models are left out, since a chat session
+cannot use them. Without a key (CLI sign-in with Google), or when that request
+fails, it shows a short built-in list: Gemini Helium (the default), Gemini
+Carbon, Gemini Neon, Gemini 3.8 Flash and Gemini 3.5 Flash-Lite. The codes and
+prices come from Google's [model list](https://aistudio.google.com/docs/models)
+and [pricing](https://aistudio.google.com/docs/pricing) pages. Gemini 2.5
+Flash and 2.5 Pro are deprecated there and Gemini 2.0 Flash is shut down, so
+they are no longer offered.
+
 ## Upstream
 
 - **Gemini CLI** — <https://github.com/google-gemini/gemini-cli>

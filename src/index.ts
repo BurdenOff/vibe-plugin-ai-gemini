@@ -293,7 +293,7 @@ function oldNodeBlocks(node: number | null, host: VendorCliEnv): boolean {
 }
 
 const DISPLAY_NAME = "Google Gemini";
-const DEFAULT_MODEL = "gemini-2.5-flash";
+const DEFAULT_MODEL = "gemini-helium";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 const CLI_NPM_PACKAGE = "@google/gemini-cli";
@@ -355,41 +355,188 @@ export function geminiFailureMessage(
   return message;
 }
 
+/**
+ * Fallback model list, used when the Gemini API cannot be asked (CLI sign-in
+ * with Google and no API key, or the request fails). Model codes, limits and
+ * prices are taken from Google's model and pricing pages
+ * (https://aistudio.google.com/docs/models, /docs/pricing), checked
+ * 2026-12-27. Gemini 2.5 Flash and 2.5 Pro are deprecated there (requests are
+ * routed to newer models) and Gemini 2.0 Flash is shut down, so they are gone.
+ * Image, speech and live models are left out: a chat session cannot use them.
+ */
 const KNOWN_MODELS: AIModelInfo[] = [
   {
-    id: "gemini-2.5-flash",
-    name: "Gemini 2.5 Flash",
+    id: "gemini-helium",
+    name: "Gemini Helium",
     provider: PROVIDER_NAME,
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 0.15,
-    outputPricePerMToken: 0.6,
+    inputPricePerMToken: 1.5,
+    outputPricePerMToken: 7.5,
   },
   {
-    id: "gemini-2.5-pro",
-    name: "Gemini 2.5 Pro",
+    id: "gemini-4-carbon",
+    name: "Gemini Carbon",
     provider: PROVIDER_NAME,
     contextWindow: 1_048_576,
     maxOutputTokens: 65_536,
     supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 1.25,
-    outputPricePerMToken: 10.0,
+    inputPricePerMToken: 4.0,
+    outputPricePerMToken: 20.0,
   },
   {
-    id: "gemini-2.0-flash",
-    name: "Gemini 2.0 Flash",
+    id: "gemini-4-neon",
+    name: "Gemini Neon",
     provider: PROVIDER_NAME,
     contextWindow: 1_048_576,
-    maxOutputTokens: 8_192,
+    maxOutputTokens: 65_536,
     supportsVision: true,
     supportsStreaming: true,
-    inputPricePerMToken: 0.1,
-    outputPricePerMToken: 0.4,
+    inputPricePerMToken: 3.0,
+    outputPricePerMToken: 15.0,
+  },
+  {
+    id: "gemini-3.8-flash",
+    name: "Gemini 3.8 Flash",
+    provider: PROVIDER_NAME,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsVision: true,
+    supportsStreaming: true,
+    inputPricePerMToken: 0.75,
+    outputPricePerMToken: 3.75,
+  },
+  {
+    id: "gemini-3.5-flash-lite",
+    name: "Gemini 3.5 Flash-Lite",
+    provider: PROVIDER_NAME,
+    contextWindow: 1_048_576,
+    maxOutputTokens: 65_536,
+    supportsVision: true,
+    supportsStreaming: true,
+    inputPricePerMToken: 0.3,
+    outputPricePerMToken: 2.5,
   },
 ];
+
+/**
+ * Standard text prices (USD per million input and output tokens) of models
+ * the API serves, from the same pricing page. The models.list API does not
+ * report prices, so this fills them in for cost estimates.
+ */
+const GEMINI_PRICES: Record<string, [number, number]> = Object.fromEntries(
+  KNOWN_MODELS.map((m) => [
+    m.id,
+    [m.inputPricePerMToken, m.outputPricePerMToken] as [number, number],
+  ]),
+);
+
+/** Price of a model code ("models/" prefix allowed). */
+export function geminiModelPrice(id: string): [number, number] | undefined {
+  return GEMINI_PRICES[id.replace(/^models\//, "")];
+}
+
+/** One entry of the Gemini API model list (models.list). */
+export interface GeminiModelEntry {
+  name?: string;
+  displayName?: string;
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+  supportedActions?: string[];
+}
+
+/**
+ * Model codes a text chat cannot use: image, speech, live/audio,
+ * transcription and embedding models, and other media models.
+ */
+const NON_CHAT_MODEL =
+  /(image|tts|live|audio|transcribe|embedding|embed|aqa|imagen|veo|lyria|banana|robotics|computer-use)/i;
+
+/** How long a model list from the Gemini API is reused. */
+const MODEL_LIST_TTL_MS = 10 * 60_000;
+/** The model list request gives up after this long and the fallback is used. */
+const MODEL_LIST_TIMEOUT_MS = 10_000;
+
+/** Turn Gemini API model entries into the provider's model list. */
+export function geminiModelsFromApi(
+  entries: GeminiModelEntry[],
+): AIModelInfo[] {
+  const known = new Map(KNOWN_MODELS.map((m) => [m.id, m]));
+  const seen = new Set<string>();
+  const out: AIModelInfo[] = [];
+  for (const e of entries) {
+    const id = (e?.name ?? "").replace(/^models\//, "");
+    if (!id.startsWith("gemini-") || NON_CHAT_MODEL.test(id)) continue;
+    if (e.supportedActions && !e.supportedActions.includes("generateContent")) {
+      continue;
+    }
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const k = known.get(id);
+    const price = geminiModelPrice(id);
+    out.push({
+      id,
+      name: e.displayName?.trim() || k?.name || id,
+      provider: PROVIDER_NAME,
+      contextWindow: e.inputTokenLimit ?? k?.contextWindow ?? 1_048_576,
+      maxOutputTokens: e.outputTokenLimit ?? k?.maxOutputTokens ?? 65_536,
+      supportsVision: true,
+      supportsStreaming: true,
+      inputPricePerMToken: price?.[0] ?? 0,
+      outputPricePerMToken: price?.[1] ?? 0,
+    });
+  }
+  return out;
+}
+
+/** The part of the @google/genai client the model list uses. */
+interface GeminiModelLister {
+  models: {
+    list(params?: {
+      config?: { pageSize?: number; abortSignal?: AbortSignal };
+    }): Promise<AsyncIterable<GeminiModelEntry>>;
+  };
+}
+
+/**
+ * The chat models this API key can use, from the Gemini API (models.list).
+ * Throws when the list cannot be read; the caller falls back.
+ */
+export async function fetchGeminiModels(
+  apiKey: string,
+  makeClient?: (apiKey: string) => GeminiModelLister,
+): Promise<AIModelInfo[]> {
+  let client: GeminiModelLister;
+  if (makeClient) {
+    client = makeClient(apiKey);
+  } else {
+    const mod = await import("@google/genai");
+    // The SDK's Models.list returns a Pager of Model, which matches this shape.
+    client = new mod.GoogleGenAI({ apiKey }) as unknown as GeminiModelLister;
+  }
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), MODEL_LIST_TIMEOUT_MS);
+  try {
+    const entries: GeminiModelEntry[] = [];
+    const pager = await client.models.list({
+      config: { pageSize: 100, abortSignal: abort.signal },
+    });
+    for await (const entry of pager) {
+      entries.push(entry);
+      if (entries.length >= 500 || abort.signal.aborted) break;
+    }
+    if (abort.signal.aborted) throw new Error("Gemini model list timed out");
+    const models = geminiModelsFromApi(entries);
+    if (models.length === 0)
+      throw new Error("Gemini API listed no chat models");
+    return models;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // ── SDK Adapter ─────────────────────────────────────────────────────────
 
@@ -579,7 +726,7 @@ class GeminiSdkAdapter implements ProviderAdapter {
   }
 
   async listModels(): Promise<AIModelInfo[]> {
-    return KNOWN_MODELS;
+    return [...KNOWN_MODELS];
   }
 
   cancel(_abortController: AbortController): void {
@@ -725,7 +872,7 @@ class GeminiCliAdapter implements ProviderAdapter {
   }
 
   async listModels(): Promise<AIModelInfo[]> {
-    return KNOWN_MODELS;
+    return [...KNOWN_MODELS];
   }
 
   private buildArgs(
@@ -822,6 +969,11 @@ class GeminiProvider implements AIAgentProvider {
   private adapter: ProviderAdapter | null = null;
   private currentMode: ProviderMode | null = null;
   private cachedApiKey: string | undefined;
+  private modelCache: {
+    at: number;
+    key: string;
+    models: AIModelInfo[];
+  } | null = null;
 
   setHostServices(hs: HostServices) {
     this.hostServices = hs;
@@ -846,6 +998,7 @@ class GeminiProvider implements AIAgentProvider {
   dispose(): void {
     this.sessions.clear();
     this.cachedApiKey = undefined;
+    this.modelCache = null;
     this.adapter = null;
     this.currentMode = null;
     this.hostServices = null;
@@ -964,10 +1117,36 @@ class GeminiProvider implements AIAgentProvider {
     };
   }
 
+  /**
+   * With an API key, the chat models that key can use, from the Gemini API
+   * (reused for ten minutes per key). Otherwise, or when that request fails,
+   * the short fallback list checked against Google's docs.
+   */
   async listModels(): Promise<AIModelInfo[]> {
-    const adapter = this.getAdapter();
-    if (adapter.listModels) return adapter.listModels();
-    return KNOWN_MODELS;
+    const now = Date.now();
+    const apiKey = (await this.resolveApiKey().catch(() => undefined))?.trim();
+    if (apiKey) {
+      const cached = this.modelCache;
+      if (
+        cached &&
+        cached.key === apiKey &&
+        now - cached.at < MODEL_LIST_TTL_MS
+      ) {
+        return [...cached.models];
+      }
+      try {
+        const models = await fetchGeminiModels(apiKey);
+        this.modelCache = { at: now, key: apiKey, models };
+        return [...models];
+      } catch (err) {
+        this.log(
+          "info",
+          // Never log a key, even if an error message were to echo one.
+          `Model list from the Gemini API failed, using the built-in list: ${(err instanceof Error ? err.message : String(err)).replace(/AIza[0-9A-Za-z_-]{20,}/g, "[key]")}`,
+        );
+      }
+    }
+    return [...KNOWN_MODELS];
   }
 
   async cancelRequest(sessionId: string): Promise<void> {
@@ -1375,11 +1554,11 @@ class GeminiProvider implements AIAgentProvider {
     session.stats.outputTokens += outputTokens;
     session.stats.requestCount += 1;
 
-    const modelInfo = KNOWN_MODELS.find((m) => m.id === model);
-    if (modelInfo) {
+    const price = geminiModelPrice(model);
+    if (price) {
       session.stats.estimatedCostUsd +=
-        (inputTokens / 1_000_000) * modelInfo.inputPricePerMToken +
-        (outputTokens / 1_000_000) * modelInfo.outputPricePerMToken;
+        (inputTokens / 1_000_000) * price[0] +
+        (outputTokens / 1_000_000) * price[1];
     }
 
     if (!session.stats.modelBreakdown) session.stats.modelBreakdown = {};
