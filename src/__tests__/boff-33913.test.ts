@@ -89,18 +89,27 @@ function host(opts: {
 
 describe("geminiCliArgs", () => {
   it("runs one headless prompt without the prompt in the arguments", () => {
-    expect(geminiCliArgs("gemini-2.5-pro", "plan")).toEqual([
+    expect(geminiCliArgs("gemini-2.5-pro", "plan", true)).toEqual([
       "--skip-trust",
       "--model",
       "gemini-2.5-pro",
       "--approval-mode",
       "plan",
     ]);
-    expect(geminiCliArgs("default", undefined)).not.toContain("--model");
+    expect(geminiCliArgs("default", undefined, true)).not.toContain("--model");
+  });
+
+  it("trusts only a folder the user chose", () => {
+    expect(geminiCliArgs("default", "acceptEdits", true)).toContain(
+      "--skip-trust",
+    );
+    expect(geminiCliArgs("default", "acceptEdits", false)).not.toContain(
+      "--skip-trust",
+    );
   });
 
   it("has no prompt flag at all: the prompt goes on stdin (BOFF-36239)", () => {
-    const args = geminiCliArgs("gemini-2.5-flash", "acceptEdits");
+    const args = geminiCliArgs("gemini-2.5-flash", "acceptEdits", true);
     expect(args.some((a) => a === "-p" || a.startsWith("--prompt"))).toBe(
       false,
     );

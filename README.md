@@ -30,6 +30,12 @@ In CLI mode the plugin hands the prompt, including the conversation context from
 
 One limitation remains in the CLI itself: when you turn on the Gemini CLI's own sandbox (`GEMINI_SANDBOX` or the `sandbox` setting), the CLI passes the input to the sandbox process as a `--prompt` argument. The plugin never turns the sandbox on.
 
+## Folder trust and Stop
+
+The plugin trusts a folder for the Gemini CLI (`--skip-trust`) only when you chose that folder as the session's working folder. Without a chosen folder the CLI runs in the agent's own directory, which is not trusted for you: its project settings, `.env` file, MCP servers and hooks stay off, and when the CLI's folder trust is turned on it refuses the run and the error tells you to choose a working folder.
+
+Stop in the app, deleting the session and stopping or reloading the plugin end the running request: the Gemini CLI process is stopped (SIGTERM, then SIGKILL after five seconds), and an API request is aborted. A stopped request is not counted in the session's usage.
+
 ## Models
 
 With a Gemini API key, the model picker shows the chat models that key can

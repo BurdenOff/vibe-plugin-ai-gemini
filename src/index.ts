@@ -16,6 +16,7 @@ import {
   commandVersion,
   hostEnv,
   installNpmCli,
+  KILL_GRACE_MS,
   nodeMajor,
   prereqInstallResult,
   resolveCli,
@@ -225,10 +226,15 @@ interface LogIngester {
 // ── Adapter Interface ───────────────────────────────────────────────────
 
 interface ProviderAdapter {
+  /**
+   * `signal` is the session's request: aborting it (Stop in the app, a
+   * deleted session) ends the request or the CLI process.
+   */
   sendPrompt(
     prompt: string,
     model: string,
     config: AISessionConfig,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -240,6 +246,7 @@ interface ProviderAdapter {
     model: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -307,7 +314,18 @@ const SIGN_IN_STEP =
   "Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google or enter a Gemini API key.";
 
 /** Known CLI failure causes and what to do (BOFF-33913). */
+/** What to do when the CLI refuses a folder nobody trusted. */
+export const UNTRUSTED_FOLDER_STEP =
+  "Gemini only runs in a folder it trusts. Choose a working folder for this session, and VibeControls trusts that folder for you.";
+
+/** The error of a request that was stopped (Stop in the app, a deleted session). */
+const REQUEST_CANCELLED = "Request cancelled";
+
 const CLI_ERROR_HINTS: CliErrorHint[] = [
+  {
+    match: /FatalUntrustedWorkspaceError|untrusted (workspace|folder)/i,
+    nextStep: UNTRUSTED_FOLDER_STEP,
+  },
   {
     match:
       /File is not defined|Unsupported engine|requires node|SyntaxError: Unexpected token|env: '?node'?: No such file|node: not found/i,
@@ -622,6 +640,7 @@ class GeminiSdkAdapter implements ProviderAdapter {
     prompt: string,
     model: string,
     config: AISessionConfig,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -633,7 +652,8 @@ class GeminiSdkAdapter implements ProviderAdapter {
     const sdkConfig: {
       maxOutputTokens?: number;
       temperature?: number;
-    } = {};
+      abortSignal?: AbortSignal;
+    } = signal ? { abortSignal: signal } : {};
     if (config.maxTokens) sdkConfig.maxOutputTokens = config.maxTokens;
     if (config.temperature !== undefined)
       sdkConfig.temperature = config.temperature;
@@ -664,6 +684,7 @@ class GeminiSdkAdapter implements ProviderAdapter {
     model: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -675,7 +696,8 @@ class GeminiSdkAdapter implements ProviderAdapter {
     const sdkConfig: {
       maxOutputTokens?: number;
       temperature?: number;
-    } = {};
+      abortSignal?: AbortSignal;
+    } = signal ? { abortSignal: signal } : {};
     if (config.maxTokens) sdkConfig.maxOutputTokens = config.maxTokens;
     if (config.temperature !== undefined)
       sdkConfig.temperature = config.temperature;
@@ -691,12 +713,14 @@ class GeminiSdkAdapter implements ProviderAdapter {
 
     let fullContent = "";
     for await (const chunk of stream) {
+      if (signal?.aborted) break;
       const text = chunk.text ?? "";
       if (text) {
         fullContent += text;
         onChunk({ type: "text", content: text });
       }
     }
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
 
     onChunk({ type: "done", content: "" });
 
@@ -766,6 +790,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     prompt: string,
     model: string,
     config: AISessionConfig,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -781,7 +806,9 @@ class GeminiCliAdapter implements ProviderAdapter {
       timeoutMs,
       // The prompt goes on stdin, never into the argument list (BOFF-36239).
       input: prompt,
+      ...(signal ? { signal } : {}),
     });
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     const { stdout, stderr, exitCode } = result;
 
     // A non-zero exit is an error even with output (sign-in prompts and
@@ -807,6 +834,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     model: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     inputTokens: number;
@@ -826,6 +854,17 @@ class GeminiCliAdapter implements ProviderAdapter {
       timeout: (config.providerConfig?.timeoutMs as number) || 300_000,
     });
 
+    // Stop in the app, a deleted session or a stopped plugin ends the CLI,
+    // so no process keeps running (and possibly editing) for nobody.
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      proc.kill("SIGTERM");
+      // A CLI that ignores SIGTERM is killed after the grace period.
+      killTimer ??= setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+    };
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
+
     let fullContent = "";
     const reader = proc.stdout.getReader();
 
@@ -842,6 +881,9 @@ class GeminiCliAdapter implements ProviderAdapter {
     }
 
     const exitCode = await proc.exited;
+    signal?.removeEventListener("abort", onAbort);
+    if (killTimer) clearTimeout(killTimer);
+    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     if (exitCode !== 0) {
       const stderr = await new Response(proc.stderr).text();
       throw new Error(
@@ -881,7 +923,11 @@ class GeminiCliAdapter implements ProviderAdapter {
   }
 
   private buildArgs(config: AISessionConfig, model: string): string[] {
-    return geminiCliArgs(model, config.permissionMode);
+    return geminiCliArgs(
+      model,
+      config.permissionMode,
+      Boolean(config.workingDirectory?.trim()),
+    );
   }
 }
 
@@ -896,8 +942,15 @@ class GeminiCliAdapter implements ProviderAdapter {
  * of stdin as the prompt, up to 8 MB), so no `--prompt` flag is needed; a
  * separate `-p <text>` value that starts with dashes, as the context does,
  * also used to stop the CLI with "Not enough arguments following: p"
- * (BOFF-33913), which stdin avoids as well. `--skip-trust` stops the
- * folder-trust question in an unattended run.
+ * (BOFF-33913), which stdin avoids as well.
+ *
+ * `--skip-trust` trusts the run's folder for this run, so the folder-trust
+ * check cannot stop an unattended run. It is passed only when the user chose
+ * the session's working folder (`folderChosen`). Without a chosen folder the
+ * CLI runs in the agent's own directory, which nobody picked, and that folder
+ * is not trusted on the user's behalf: its `.gemini/settings.json`, `.env`,
+ * MCP servers and hooks stay off, or the CLI refuses the run when folder
+ * trust is on (see UNTRUSTED_FOLDER_STEP).
  *
  * Limitation: in the CLI's own sandbox mode (GEMINI_SANDBOX or the `sandbox`
  * setting, which this plugin never turns on) the CLI itself hands stdin to
@@ -906,9 +959,10 @@ class GeminiCliAdapter implements ProviderAdapter {
 export function geminiCliArgs(
   model: string,
   mode: PermissionMode | undefined,
+  folderChosen: boolean,
 ): string[] {
   return [
-    "--skip-trust",
+    ...(folderChosen ? ["--skip-trust"] : []),
     ...(model && model !== "default" ? ["--model", model] : []),
     ...permissionFlags(mode),
   ];
@@ -1001,6 +1055,11 @@ class GeminiProvider implements AIAgentProvider {
   }
 
   dispose(): void {
+    // A stopped or reloaded plugin ends every running request, so no CLI
+    // process outlives it.
+    for (const session of this.sessions.values()) {
+      session.abortController?.abort();
+    }
     this.sessions.clear();
     this.cachedApiKey = undefined;
     this.modelCache = null;
@@ -1250,6 +1309,11 @@ class GeminiProvider implements AIAgentProvider {
       throw new Error("Session is terminated");
 
     session.status = "processing";
+    // cancelRequest and destroySession abort this, which ends the request or
+    // the CLI process (the controller used to be made for streams only, and
+    // the adapters never saw it).
+    const abortController = new AbortController();
+    session.abortController = abortController;
     session.updatedAt = new Date().toISOString();
     const startTime = Date.now();
 
@@ -1264,11 +1328,15 @@ class GeminiProvider implements AIAgentProvider {
         fullPrompt,
         model,
         session.config,
+        abortController.signal,
       );
+      if (abortController.signal.aborted) throw new Error(REQUEST_CANCELLED);
       const durationMs = Date.now() - startTime;
 
       this.updateStats(session, result.inputTokens, result.outputTokens, model);
       session.status = "active";
+      if (session.abortController === abortController)
+        session.abortController = null;
       session.updatedAt = new Date().toISOString();
 
       this.logIngester?.append({
@@ -1289,12 +1357,37 @@ class GeminiProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.updatedAt = new Date().toISOString();
-      const errorMsg = err instanceof Error ? err.message : "Unknown error";
-      this.logIngester?.append({ sessionId, type: "error", content: errorMsg });
-      throw err;
+      if (session.abortController === abortController)
+        session.abortController = null;
+      throw this.failRequest(session, sessionId, err, abortController.signal);
     }
+  }
+
+  /**
+   * Mark a failed request on the session and log it. A stopped request is
+   * "Request cancelled" (the SDK's own abort error says less), and a session
+   * that was ended meanwhile stays terminated.
+   */
+  private failRequest(
+    session: ManagedSession,
+    sessionId: string,
+    err: unknown,
+    signal: AbortSignal,
+  ): Error {
+    const error = signal.aborted
+      ? new Error(REQUEST_CANCELLED)
+      : err instanceof Error
+        ? err
+        : new Error("Unknown error");
+    if (session.status !== "terminated")
+      session.status = signal.aborted ? "active" : "error";
+    session.updatedAt = new Date().toISOString();
+    this.logIngester?.append({
+      sessionId,
+      type: "error",
+      content: error.message,
+    });
+    return error;
   }
 
   async streamPrompt(
@@ -1309,7 +1402,8 @@ class GeminiProvider implements AIAgentProvider {
       throw new Error("Session is terminated");
 
     session.status = "processing";
-    session.abortController = new AbortController();
+    const abortController = new AbortController();
+    session.abortController = abortController;
     session.updatedAt = new Date().toISOString();
     const startTime = Date.now();
 
@@ -1325,12 +1419,15 @@ class GeminiProvider implements AIAgentProvider {
         model,
         session.config,
         onChunk ?? (() => {}),
+        abortController.signal,
       );
+      if (abortController.signal.aborted) throw new Error(REQUEST_CANCELLED);
       const durationMs = Date.now() - startTime;
 
       this.updateStats(session, result.inputTokens, result.outputTokens, model);
       session.status = "active";
-      session.abortController = null;
+      if (session.abortController === abortController)
+        session.abortController = null;
       session.updatedAt = new Date().toISOString();
 
       this.logIngester?.append({
@@ -1351,12 +1448,9 @@ class GeminiProvider implements AIAgentProvider {
         metadata: result.metadata,
       };
     } catch (err) {
-      session.status = "error";
-      session.abortController = null;
-      session.updatedAt = new Date().toISOString();
-      const errorMsg = err instanceof Error ? err.message : "Unknown error";
-      this.logIngester?.append({ sessionId, type: "error", content: errorMsg });
-      throw err;
+      if (session.abortController === abortController)
+        session.abortController = null;
+      throw this.failRequest(session, sessionId, err, abortController.signal);
     }
   }
 
