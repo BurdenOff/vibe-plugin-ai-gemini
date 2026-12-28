@@ -26,6 +26,7 @@ import {
   type CliPromptResult,
   type InstallOutcome,
   type VendorCliEnv,
+  withoutSecrets,
 } from "./vendor-cli.js";
 import type {
   HostServices,
@@ -395,6 +396,19 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
  * to `~` (see `cliFailureMessage`).
  */
 export function geminiFailureMessage(
+  result: {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+  },
+  timeoutMs?: number,
+  secrets: Array<string | undefined> = [],
+): string {
+  return withoutSecrets(failureText(result, timeoutMs), secrets);
+}
+
+function failureText(
   result: {
     exitCode: number | null;
     stdout: string;
@@ -889,7 +903,12 @@ class GeminiCliAdapter implements ProviderAdapter {
     // A non-zero exit is an error even with output (sign-in prompts and
     // Node.js crashes used to come back as the answer).
     if (exitCode !== 0 || result.timedOut) {
-      throw new Error(geminiFailureMessage(result, timeoutMs));
+      throw new Error(
+        geminiFailureMessage(result, timeoutMs, [
+          env["GEMINI_API_KEY"],
+          env["GOOGLE_API_KEY"],
+        ]),
+      );
     }
 
     const content = stdout.trim() || stderr.trim();
@@ -937,7 +956,12 @@ class GeminiCliAdapter implements ProviderAdapter {
     }
     if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
     if (run.exitCode !== 0 || run.timedOut) {
-      throw new Error(geminiFailureMessage(run, timeoutMs));
+      throw new Error(
+        geminiFailureMessage(run, timeoutMs, [
+          env["GEMINI_API_KEY"],
+          env["GOOGLE_API_KEY"],
+        ]),
+      );
     }
     const fullContent = run.stdout;
     onChunk({ type: "done", content: "" });

@@ -667,6 +667,31 @@ export function readableTail(output: string, count = 6): string {
 }
 
 /**
+ * Key formats that must never reach the chat, whatever a CLI prints: Google
+ * API keys and the usual `sk-` style secret keys.
+ */
+const KEY_PATTERNS = [/AIza[0-9A-Za-z_-]{35}/g, /\bsk-[A-Za-z0-9_-]{20,}/g];
+
+/**
+ * The text with every known secret value and every recognisable API key
+ * replaced by `[key]`. A CLI can echo its configuration or a request URL in
+ * an error; the chat message must not carry the key (BOFF-36491).
+ */
+export function withoutSecrets(
+  text: string,
+  secrets: Array<string | undefined> = [],
+): string {
+  let out = text;
+  for (const secret of secrets) {
+    const value = secret?.trim();
+    // Very short values would blank out ordinary words.
+    if (value && value.length >= 8) out = out.split(value).join("[key]");
+  }
+  for (const pattern of KEY_PATTERNS) out = out.replace(pattern, "[key]");
+  return out;
+}
+
+/**
  * The error for a failed CLI run: the CLI's own last lines plus the next
  * step when the output matches a known cause (not signed in, no provider
  * configured, ...). Sign-in failures used to come back as model output with

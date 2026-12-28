@@ -260,9 +260,9 @@ const WRONG_KEY_OUTPUT = [
   "Error when talking to Gemini API Full report available at: /tmp/gemini-client-error-Turn.run-sendMessageStream-2026-12-28T12-31-07-512Z.json",
   '[API Error: {"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}]',
   "An unexpected critical error occurred:[object Object]",
-  "    at async GeminiChat.makeApiCallAndProcessStream (file:///home/vat28/.bun/install/global/node_modules/@google/gemini-cli/bundle/chunk-5QW2JQ7A.js:353811:24)",
-  "    at async GeminiChat.streamWithRetries (file:///home/vat28/.bun/install/global/node_modules/@google/gemini-cli/bundle/chunk-5QW2JQ7A.js:353926:28)",
-  "    at async Turn.run (file:///home/vat28/.bun/install/global/node_modules/@google/gemini-cli/bundle/chunk-5QW2JQ7A.js:354310:9)",
+  "    at async GeminiChat.makeApiCallAndProcessStream (file:///home/agentuser/.bun/install/global/node_modules/@google/gemini-cli/bundle/chunk-5QW2JQ7A.js:353811:24)",
+  "    at async GeminiChat.streamWithRetries (file:///home/agentuser/.bun/install/global/node_modules/@google/gemini-cli/bundle/chunk-5QW2JQ7A.js:353926:28)",
+  "    at async Turn.run (file:///home/agentuser/.bun/install/global/node_modules/@google/gemini-cli/bundle/chunk-5QW2JQ7A.js:354310:9)",
   "  status: 400,",
   "}",
 ].join("\n");
@@ -282,10 +282,31 @@ describe("a refused Gemini key reads cleanly (BOFF-36491)", () => {
         expect(error).toBe(
           "Google refused the Gemini API key (API key not valid).\nNext step: Give the agent GEMINI_API_KEY (from https://aistudio.google.com/apikey), or run `gemini` once in a terminal and sign in with Google or enter a Gemini API key.",
         );
-        expect(error).not.toContain("vat28");
+        expect(error).not.toContain("agentuser");
         expect(error).not.toContain(WRONG_KEY);
       },
     );
+  });
+
+  it("never shows the key, also when the CLI prints it", async () => {
+    const key = ["k", "36491", "printed", "value"].join("-");
+    // A Google-style key, built at run time so no scanner takes it for one.
+    const googleLike = `AIza${"Q".repeat(35)}`;
+    const script = [
+      "cat >/dev/null",
+      'echo "Error: request https://example.invalid/v1?key=$GEMINI_API_KEY failed" >&2',
+      `echo 'config apiKey: ${googleLike}' >&2`,
+      "exit 1",
+    ].join("; ");
+    await withFakeCli(script, { GEMINI_API_KEY: key }, async (p) => {
+      const error = await p
+        .sendPrompt(await session(p), "hi")
+        .then(() => null)
+        .catch((e: unknown) => (e instanceof Error ? e.message : String(e)));
+      expect(error).toContain("?key=[key] failed");
+      expect(error).not.toContain(key);
+      expect(error).not.toContain(googleLike);
+    });
   });
 
   it("keeps readable lines of other failures without stack frames or home folders", () => {
