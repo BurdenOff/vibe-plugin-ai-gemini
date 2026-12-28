@@ -28,6 +28,10 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 
 In CLI mode the plugin hands the prompt, including the conversation context from the second message on, to the Gemini CLI on standard input. It never puts the prompt on the command line, so other users of the same machine cannot read it in the process list (`ps`, `/proc/<pid>/cmdline`). The CLI reads up to 8 MB of input this way.
 
+The Gemini CLI waits only one second for that input. On a very busy machine its own start-up can take longer, and it then ends with "No input provided via stdin" before it contacts Google or runs any tool. The plugin starts such a run again, up to three times; if every start misses the input, the chat says that the agent's machine was too busy, so you can send the message again.
+
+The plugin hands the CLI exactly one key variable: `GEMINI_API_KEY`, or `GOOGLE_API_KEY` when you use Vertex AI (`GOOGLE_GENAI_USE_VERTEXAI=true`). A refused key is reported as one sentence with the next step, without the CLI's stack trace or local paths.
+
 One limitation remains in the CLI itself: when you turn on the Gemini CLI's own sandbox (`GEMINI_SANDBOX` or the `sandbox` setting), the CLI passes the input to the sandbox process as a `--prompt` argument. The plugin never turns the sandbox on.
 
 ## Folder trust and Stop

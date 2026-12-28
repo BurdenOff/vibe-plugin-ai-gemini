@@ -23,8 +23,10 @@ import {
   runCliPrompt,
   shortVersion,
   type CliErrorHint,
+  type CliPromptResult,
   type InstallOutcome,
   type VendorCliEnv,
+  withoutSecrets,
 } from "./vendor-cli.js";
 import type {
   HostServices,
@@ -318,10 +320,59 @@ const SIGN_IN_STEP =
 export const UNTRUSTED_FOLDER_STEP =
   "Gemini only runs in a folder it trusts. Choose a working folder for this session, and VibeControls trusts that folder for you.";
 
+/** Longest wait for the rest of stderr after a streamed CLI run exited. */
+const STDERR_DRAIN_MS = 1_000;
+
 /** The error of a request that was stopped (Stop in the app, a deleted session). */
 const REQUEST_CANCELLED = "Request cancelled";
 
+/**
+ * What gemini-cli prints when it read no prompt. It waits only one second
+ * for piped stdin (`readStdin`, `pipedInputShouldBeAvailableInMs`); a timer
+ * started when it begins to read ends the read with empty input. libuv runs
+ * due timers before it polls for input, so when the CLI's own start-up holds
+ * the event loop for a second on a busy machine, the prompt the plugin wrote
+ * is ignored although it already waits in the pipe (BOFF-36512). The CLI
+ * then exits with code 42 (FATAL_INPUT_ERROR) before it contacts Google or
+ * runs any tool.
+ */
+const STDIN_MISSED = /No input provided via stdin/i;
+const FATAL_INPUT_ERROR = 42;
+
+/**
+ * How often one turn starts the CLI when it missed the prompt on stdin. A
+ * start that missed it ended before any model call or tool run, so a new
+ * start repeats nothing. (Only a SessionStart hook the user configured for
+ * the Gemini CLI runs again.)
+ */
+export const STDIN_ATTEMPTS = 3;
+
+/** True when a run ended because the CLI did not read its prompt in time. */
+export function missedStdinPrompt(result: {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}): boolean {
+  return (
+    result.exitCode === FATAL_INPUT_ERROR &&
+    STDIN_MISSED.test(`${result.stderr}\n${result.stdout}`)
+  );
+}
+
+const BUSY_HOST_STEP = `The agent's machine was too busy for the Gemini CLI to read the message in time (${STDIN_ATTEMPTS} tries). Send the message again; if this keeps happening, reduce the load on that machine.`;
+
+/**
+ * Output of a refused or missing sign-in. Only real key and sign-in errors
+ * count: the CLI's notice "Both GOOGLE_API_KEY and GEMINI_API_KEY are set"
+ * names the variable on every run and is no key error (BOFF-36512). A bare
+ * 401 or 403 counts only as a word of its own, not inside a path or a
+ * `file.js:403:12` position of a stack frame.
+ */
+const KEY_ERROR =
+  /API key not valid|API_KEY_INVALID|API key expired|API_KEY_EXPIRED|PERMISSION_DENIED|UNAUTHENTICATED|must specify the GEMINI_API_KEY|auth(entication)? method|login with google|not authenticated|(?<![\w.:/-])40[13](?![\w.:/-])/i;
+
 const CLI_ERROR_HINTS: CliErrorHint[] = [
+  { match: STDIN_MISSED, nextStep: BUSY_HOST_STEP },
   {
     match: /FatalUntrustedWorkspaceError|untrusted (workspace|folder)/i,
     nextStep: UNTRUSTED_FOLDER_STEP,
@@ -331,11 +382,7 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
       /File is not defined|Unsupported engine|requires node|SyntaxError: Unexpected token|env: '?node'?: No such file|node: not found/i,
     nextStep: NODE_STEP,
   },
-  {
-    match:
-      /GEMINI_API_KEY|auth(entication)? method|login with google|not authenticated|API key not valid|\b401\b|\b403\b/i,
-    nextStep: SIGN_IN_STEP,
-  },
+  { match: KEY_ERROR, nextStep: SIGN_IN_STEP },
   {
     match: /could not be started|not found in \$PATH|ENOENT/i,
     nextStep:
@@ -344,9 +391,12 @@ const CLI_ERROR_HINTS: CliErrorHint[] = [
 ];
 
 /**
- * The Gemini CLI prints a refused API key deep inside a stack trace, so the
- * last lines of its output (what `cliFailureMessage` shows) are stack frames.
- * Put the cause in front when the output names it (BOFF-33913).
+ * The error text for a failed Gemini CLI run. A refused API key comes deep
+ * inside a Node.js stack trace whose frames carry the agent's local user
+ * name and install paths, so for a refused key the message is only the
+ * cause and the next step (BOFF-33913, BOFF-36491). Other failures keep the
+ * CLI's last lines, without stack frames and with the home folder shortened
+ * to `~` (see `cliFailureMessage`).
  */
 export function geminiFailureMessage(
   result: {
@@ -356,21 +406,34 @@ export function geminiFailureMessage(
     timedOut: boolean;
   },
   timeoutMs?: number,
+  secrets: Array<string | undefined> = [],
 ): string {
-  const message = cliFailureMessage(
-    DISPLAY_NAME,
-    result,
-    CLI_ERROR_HINTS,
-    timeoutMs,
-  );
-  const output = `${result.stderr}\n${result.stdout}`;
-  if (/API key not valid|API_KEY_INVALID/i.test(output)) {
-    return `Google refused the Gemini API key (API key not valid).\n${message}`;
+  return withoutSecrets(failureText(result, timeoutMs), secrets);
+}
+
+function failureText(
+  result: {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+    timedOut: boolean;
+  },
+  timeoutMs?: number,
+): string {
+  if (!result.timedOut) {
+    const output = `${result.stderr}\n${result.stdout}`;
+    const keyStep = `Next step: ${SIGN_IN_STEP}`;
+    if (/API key not valid|API_KEY_INVALID/i.test(output)) {
+      return `Google refused the Gemini API key (API key not valid).\n${keyStep}`;
+    }
+    if (/PERMISSION_DENIED|API key expired|API_KEY_EXPIRED/i.test(output)) {
+      return `Google refused the Gemini API key (expired or not allowed for the Gemini API).\n${keyStep}`;
+    }
+    if (missedStdinPrompt(result)) {
+      return `${DISPLAY_NAME} did not read the message.\nNext step: ${BUSY_HOST_STEP}`;
+    }
   }
-  if (/PERMISSION_DENIED|API key expired|API_KEY_EXPIRED/i.test(output)) {
-    return `Google refused the Gemini API key (expired or not allowed for the Gemini API).\n${message}`;
-  }
-  return message;
+  return cliFailureMessage(DISPLAY_NAME, result, CLI_ERROR_HINTS, timeoutMs);
 }
 
 /**
@@ -759,6 +822,29 @@ class GeminiSdkAdapter implements ProviderAdapter {
   }
 }
 
+/**
+ * The CLI's environment with exactly one key variable (BOFF-36512). With
+ * both GEMINI_API_KEY and GOOGLE_API_KEY set the CLI prints a notice on
+ * every run and uses GOOGLE_API_KEY, which may be another key the agent's
+ * environment happens to carry. The Gemini API reads GEMINI_API_KEY; Vertex
+ * AI (GOOGLE_GENAI_USE_VERTEXAI=true) reads GOOGLE_API_KEY, so there the key
+ * goes into that one instead.
+ */
+export function withGeminiKey(
+  base: Record<string, string>,
+  apiKey: string,
+): Record<string, string> {
+  const env = { ...base };
+  if (/^(true|1)$/i.test(env["GOOGLE_GENAI_USE_VERTEXAI"] ?? "")) {
+    env["GOOGLE_API_KEY"] = apiKey;
+    delete env["GEMINI_API_KEY"];
+  } else {
+    env["GEMINI_API_KEY"] = apiKey;
+    delete env["GOOGLE_API_KEY"];
+  }
+  return env;
+}
+
 // ── CLI Adapter ─────────────────────────────────────────────────────────
 
 class GeminiCliAdapter implements ProviderAdapter {
@@ -779,10 +865,7 @@ class GeminiCliAdapter implements ProviderAdapter {
       ...(process.env as Record<string, string>),
     };
     const apiKey = (await this.resolveApiKey())?.trim();
-    if (apiKey) {
-      env["GEMINI_API_KEY"] = apiKey;
-      env["GOOGLE_API_KEY"] = apiKey;
-    }
+    if (apiKey) return withGeminiKey(env, apiKey);
     return env;
   }
 
@@ -800,21 +883,35 @@ class GeminiCliAdapter implements ProviderAdapter {
     const args = this.buildArgs(config, model);
     const timeoutMs =
       (config.providerConfig?.timeoutMs as number) || CLI_TIMEOUT_MS;
-    const result = await runCliPrompt([...(await cliCommand()), ...args], {
-      cwd: config.workingDirectory || process.cwd(),
-      env: await this.spawnEnv(),
-      timeoutMs,
-      // The prompt goes on stdin, never into the argument list (BOFF-36239).
-      input: prompt,
-      ...(signal ? { signal } : {}),
-    });
-    if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
+    const command = [...(await cliCommand()), ...args];
+    const env = await this.spawnEnv();
+    let result: CliPromptResult | undefined;
+    // A start that missed the prompt on stdin ended before any model call or
+    // tool run, so it is started again (BOFF-36512).
+    for (let attempt = 1; attempt <= STDIN_ATTEMPTS; attempt++) {
+      result = await runCliPrompt(command, {
+        cwd: config.workingDirectory || process.cwd(),
+        env,
+        timeoutMs,
+        // The prompt goes on stdin, never into the argument list (BOFF-36239).
+        input: prompt,
+        ...(signal ? { signal } : {}),
+      });
+      if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
+      if (!missedStdinPrompt(result)) break;
+    }
+    if (!result) throw new Error(`${DISPLAY_NAME} could not be run.`);
     const { stdout, stderr, exitCode } = result;
 
     // A non-zero exit is an error even with output (sign-in prompts and
     // Node.js crashes used to come back as the answer).
     if (exitCode !== 0 || result.timedOut) {
-      throw new Error(geminiFailureMessage(result, timeoutMs));
+      throw new Error(
+        geminiFailureMessage(result, timeoutMs, [
+          env["GEMINI_API_KEY"],
+          env["GOOGLE_API_KEY"],
+        ]),
+      );
     }
 
     const content = stdout.trim() || stderr.trim();
@@ -841,60 +938,35 @@ class GeminiCliAdapter implements ProviderAdapter {
     outputTokens: number;
     metadata?: Record<string, unknown>;
   }> {
-    const args = this.buildArgs(config, model);
-    const proc = Bun.spawn([...(await cliCommand()), ...args], {
-      // Only the prompt and then end-of-input: an inherited stdin could keep
-      // the CLI waiting, and a prompt in the argument list is readable by
-      // every local user in the process list (BOFF-36239).
-      stdin: new TextEncoder().encode(prompt),
-      stdout: "pipe",
-      stderr: "pipe",
-      cwd: config.workingDirectory || process.cwd(),
-      env: await this.spawnEnv(),
-      timeout: (config.providerConfig?.timeoutMs as number) || 300_000,
-    });
-
-    // Stop in the app, a deleted session or a stopped plugin ends the CLI,
-    // so no process keeps running (and possibly editing) for nobody.
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
-    const onAbort = (): void => {
-      proc.kill("SIGTERM");
-      // A CLI that ignores SIGTERM is killed after the grace period.
-      killTimer ??= setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
-    };
-    if (signal?.aborted) onAbort();
-    else signal?.addEventListener("abort", onAbort, { once: true });
-
-    let fullContent = "";
-    const reader = proc.stdout.getReader();
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const text = new TextDecoder().decode(value);
-        fullContent += text;
-        onChunk({ type: "text", content: text });
-      }
-    } finally {
-      reader.releaseLock();
+    const command = [...(await cliCommand()), ...this.buildArgs(config, model)];
+    const env = await this.spawnEnv();
+    const timeoutMs =
+      (config.providerConfig?.timeoutMs as number) || CLI_TIMEOUT_MS;
+    const start = () =>
+      this.streamOnce(command, env, prompt, config, timeoutMs, onChunk, signal);
+    let run = await start();
+    // A start that missed the prompt on stdin streamed nothing and ended
+    // before any model call or tool run: start it again (BOFF-36512).
+    for (
+      let attempt = 1;
+      !signal?.aborted &&
+      attempt < STDIN_ATTEMPTS &&
+      !run.stdout &&
+      missedStdinPrompt(run);
+      attempt++
+    ) {
+      run = await start();
     }
-
-    const exitCode = await proc.exited;
-    signal?.removeEventListener("abort", onAbort);
-    if (killTimer) clearTimeout(killTimer);
     if (signal?.aborted) throw new Error(REQUEST_CANCELLED);
-    if (exitCode !== 0) {
-      const stderr = await new Response(proc.stderr).text();
+    if (run.exitCode !== 0 || run.timedOut) {
       throw new Error(
-        geminiFailureMessage({
-          exitCode,
-          stdout: fullContent,
-          stderr,
-          timedOut: false,
-        }),
+        geminiFailureMessage(run, timeoutMs, [
+          env["GEMINI_API_KEY"],
+          env["GOOGLE_API_KEY"],
+        ]),
       );
     }
+    const fullContent = run.stdout;
     onChunk({ type: "done", content: "" });
 
     const inputTokens = Math.ceil(prompt.length / 4);
@@ -905,6 +977,86 @@ class GeminiCliAdapter implements ProviderAdapter {
       inputTokens,
       outputTokens,
       metadata: { mode: "cli", provider: PROVIDER_NAME },
+    };
+  }
+
+  /** One start of the CLI for a streamed turn; text goes to `onChunk`. */
+  private async streamOnce(
+    command: string[],
+    env: Record<string, string>,
+    prompt: string,
+    config: AISessionConfig,
+    timeoutMs: number,
+    onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
+  ): Promise<CliPromptResult> {
+    const proc = Bun.spawn(command, {
+      // Only the prompt and then end-of-input: an inherited stdin could keep
+      // the CLI waiting, and a prompt in the argument list is readable by
+      // every local user in the process list (BOFF-36239).
+      stdin: new TextEncoder().encode(prompt),
+      stdout: "pipe",
+      stderr: "pipe",
+      cwd: config.workingDirectory || process.cwd(),
+      env,
+    });
+
+    // Stop in the app, a deleted session or a stopped plugin ends the CLI,
+    // so no process keeps running (and possibly editing) for nobody. A run
+    // past its time limit is stopped the same way.
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const stop = (): void => {
+      proc.kill("SIGTERM");
+      // A CLI that ignores SIGTERM is killed after the grace period.
+      killTimer ??= setTimeout(() => proc.kill("SIGKILL"), KILL_GRACE_MS);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      stop();
+    }, timeoutMs);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+
+    let stdout = "";
+    const stderr = new Response(proc.stderr).text();
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const text = decoder.decode(value, { stream: true });
+        if (!text) continue;
+        stdout += text;
+        onChunk({ type: "text", content: text });
+      }
+      const rest = decoder.decode();
+      if (rest) {
+        stdout += rest;
+        onChunk({ type: "text", content: rest });
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    const exitCode = await proc.exited;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+    if (killTimer) clearTimeout(killTimer);
+    // A background child of the CLI (or of a shell wrapper) can keep stderr
+    // open after the CLI exited; the turn does not wait for it longer than
+    // the grace period, as runCliPrompt does.
+    void stderr.catch(() => undefined);
+    const stderrText = await Promise.race([
+      stderr,
+      Bun.sleep(STDERR_DRAIN_MS).then(() => ""),
+    ]);
+    return {
+      exitCode,
+      stdout,
+      stderr: stderrText,
+      timedOut: timedOut && exitCode !== 0,
     };
   }
 
@@ -1529,9 +1681,14 @@ class GeminiProvider implements AIAgentProvider {
       process.env["GOOGLE_API_KEY"]?.trim() ||
       process.env["GEMINI_API_KEY"]?.trim() ||
       this.cachedApiKey;
+    // One key variable only, as for the chat runs (BOFF-36512).
     if (apiKey) {
-      env["GOOGLE_API_KEY"] = apiKey;
-      env["GEMINI_API_KEY"] = apiKey;
+      const keyVar = /^(true|1)$/i.test(
+        process.env["GOOGLE_GENAI_USE_VERTEXAI"] ?? "",
+      )
+        ? "GOOGLE_API_KEY"
+        : "GEMINI_API_KEY";
+      env[keyVar] = apiKey;
     }
     return { binary: CLI_COMMAND, env };
   }

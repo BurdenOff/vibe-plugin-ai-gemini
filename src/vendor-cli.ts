@@ -641,6 +641,57 @@ export function stripAnsi(text: string): string {
 }
 
 /**
+ * A line that tells the user nothing and shows the agent's local paths: a
+ * stack frame (`at fn (file:///home/<user>/...:353926:28)`), a bundle or
+ * Node.js internal position, or a lone bracket of a printed error object
+ * (BOFF-36491).
+ */
+const NOISE_LINE =
+  /^\s*at\s|file:\/\/|node:internal|\.(?:c|m)?js:\d+(?::\d+)?\)?\s*$|^\s*[{}[\](),]*\s*$/;
+
+/** A user's home folder in a path, on Linux, macOS and Windows. */
+const HOME_PATH = /(?:\/home\/|\/Users\/|[A-Za-z]:\\Users\\)[^/\\\s'"`]+/g;
+
+/**
+ * The CLI's last lines that a person can read: no stack frames or bundle
+ * positions, and every home folder shortened to `~`, so the chat never shows
+ * the agent's user name or install paths (BOFF-36491).
+ */
+export function readableTail(output: string, count = 6): string {
+  return output
+    .split("\n")
+    .filter((line) => line.trim() && !NOISE_LINE.test(line))
+    .map((line) => line.replace(HOME_PATH, "~").trimEnd())
+    .slice(-count)
+    .join("\n");
+}
+
+/**
+ * Key formats that must never reach the chat, whatever a CLI prints: Google
+ * API keys and the usual `sk-` style secret keys.
+ */
+const KEY_PATTERNS = [/AIza[0-9A-Za-z_-]{35}/g, /\bsk-[A-Za-z0-9_-]{20,}/g];
+
+/**
+ * The text with every known secret value and every recognisable API key
+ * replaced by `[key]`. A CLI can echo its configuration or a request URL in
+ * an error; the chat message must not carry the key (BOFF-36491).
+ */
+export function withoutSecrets(
+  text: string,
+  secrets: Array<string | undefined> = [],
+): string {
+  let out = text;
+  for (const secret of secrets) {
+    const value = secret?.trim();
+    // Very short values would blank out ordinary words.
+    if (value && value.length >= 8) out = out.split(value).join("[key]");
+  }
+  for (const pattern of KEY_PATTERNS) out = out.replace(pattern, "[key]");
+  return out;
+}
+
+/**
  * The error for a failed CLI run: the CLI's own last lines plus the next
  * step when the output matches a known cause (not signed in, no provider
  * configured, ...). Sign-in failures used to come back as model output with
@@ -653,7 +704,7 @@ export function cliFailureMessage(
   timeoutMs = 300_000,
 ): string {
   const output = stripAnsi(`${result.stderr}\n${result.stdout}`).trim();
-  const tail = output.split("\n").filter(Boolean).slice(-6).join("\n");
+  const tail = readableTail(output);
   const hint = hints.find((h) => h.match.test(output));
   const head = result.timedOut
     ? `${display} did not finish within ${Math.round(timeoutMs / 1000)} s and was stopped.`
