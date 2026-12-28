@@ -200,6 +200,19 @@ describe("one key variable and a narrow key hint (BOFF-36512)", () => {
     expect(env.GEMINI_API_KEY).toBeUndefined();
   });
 
+  it("the terminal launch (`vibe ai run gemini`) also sets one key variable", async () => {
+    const key = ["launch", "36512"].join("_");
+    await withFakeCli("true", { GOOGLE_API_KEY: key }, async () => {
+      const plugin = createPlugin({ name: "t", dataDir: dir }).providers!
+        .ai! as unknown as {
+        getCliLaunchSpec(): { env?: Record<string, string> } | null;
+      };
+      expect(Object.keys(plugin.getCliLaunchSpec()?.env ?? {})).toEqual([
+        "GEMINI_API_KEY",
+      ]);
+    });
+  });
+
   it("does not blame the key for the 'both keys are set' notice", async () => {
     const script = [
       "echo 'Both GOOGLE_API_KEY and GEMINI_API_KEY are set. Using GOOGLE_API_KEY.' >&2",

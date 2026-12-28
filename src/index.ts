@@ -1646,9 +1646,14 @@ class GeminiProvider implements AIAgentProvider {
       process.env["GOOGLE_API_KEY"]?.trim() ||
       process.env["GEMINI_API_KEY"]?.trim() ||
       this.cachedApiKey;
+    // One key variable only, as for the chat runs (BOFF-36512).
     if (apiKey) {
-      env["GOOGLE_API_KEY"] = apiKey;
-      env["GEMINI_API_KEY"] = apiKey;
+      const keyVar = /^(true|1)$/i.test(
+        process.env["GOOGLE_GENAI_USE_VERTEXAI"] ?? "",
+      )
+        ? "GOOGLE_API_KEY"
+        : "GEMINI_API_KEY";
+      env[keyVar] = apiKey;
     }
     return { binary: CLI_COMMAND, env };
   }
