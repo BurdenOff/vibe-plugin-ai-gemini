@@ -133,7 +133,8 @@ describe("geminiFailureMessage", () => {
     expect(msg.split("\n")[0]).toBe(
       "Google refused the Gemini API key (API key not valid).",
     );
-    expect(msg).toContain("exited with code 1");
+    // Only the cause and the next step: no stack frames (BOFF-36491).
+    expect(msg).not.toContain("x.js");
     expect(msg).toContain("Next step:");
     expect(msg).toContain("GEMINI_API_KEY");
   });
