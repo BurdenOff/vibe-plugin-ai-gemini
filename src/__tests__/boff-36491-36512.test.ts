@@ -155,6 +155,17 @@ describe("a prompt the CLI missed on stdin is sent again (BOFF-36512)", () => {
     });
   });
 
+  it("streamPrompt does not wait for a background child that keeps stderr open", async () => {
+    const script =
+      "cat >/dev/null; printf 'done'; (sleep 20 >/dev/null) & exit 0";
+    await withFakeCli(script, {}, async (p) => {
+      const started = Date.now();
+      const reply = await p.streamPrompt(await session(p), "hi");
+      expect(reply.content).toBe("done");
+      expect(Date.now() - started).toBeLessThan(8_000);
+    });
+  }, 15_000);
+
   it(`gives up after ${STDIN_ATTEMPTS} starts and names the busy machine, not the key`, async () => {
     await withFakeCli(MISSED, { GEMINI_API_KEY: "k-36512" }, async (p) => {
       const error = await p

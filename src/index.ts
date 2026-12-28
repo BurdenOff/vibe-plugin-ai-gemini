@@ -320,6 +320,9 @@ const SIGN_IN_STEP =
 export const UNTRUSTED_FOLDER_STEP =
   "Gemini only runs in a folder it trusts. Choose a working folder for this session, and VibeControls trusts that folder for you.";
 
+/** Longest wait for the rest of stderr after a streamed CLI run exited. */
+const STDERR_DRAIN_MS = 1_000;
+
 /** The error of a request that was stopped (Stop in the app, a deleted session). */
 const REQUEST_CANCELLED = "Request cancelled";
 
@@ -1041,10 +1044,18 @@ class GeminiCliAdapter implements ProviderAdapter {
     clearTimeout(timer);
     signal?.removeEventListener("abort", stop);
     if (killTimer) clearTimeout(killTimer);
+    // A background child of the CLI (or of a shell wrapper) can keep stderr
+    // open after the CLI exited; the turn does not wait for it longer than
+    // the grace period, as runCliPrompt does.
+    void stderr.catch(() => undefined);
+    const stderrText = await Promise.race([
+      stderr,
+      Bun.sleep(STDERR_DRAIN_MS).then(() => ""),
+    ]);
     return {
       exitCode,
       stdout,
-      stderr: await stderr,
+      stderr: stderrText,
       timedOut: timedOut && exitCode !== 0,
     };
   }
