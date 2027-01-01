@@ -13,7 +13,7 @@ import {
   cliFailureMessage,
   bunBinary,
   cliLaunch,
-  commandVersion,
+  commandVersionCheck,
   hostEnv,
   installNpmCli,
   KILL_GRACE_MS,
@@ -1067,6 +1067,7 @@ class GeminiCliAdapter implements ProviderAdapter {
     const r = await geminiCliReadiness(hostEnv(), {
       signedIn: Boolean(apiKey),
     });
+    if (r.checking) throw new StatusCheckTimeoutError(r.message);
     return { ok: r.ready, message: r.message };
   }
 
@@ -1289,6 +1290,13 @@ class GeminiProvider implements AIAgentProvider {
     const cli = await geminiCliReadiness(hostEnv(), {
       signedIn: Boolean(apiKey),
     });
+    if (apiKey && cli.checking) {
+      return {
+        installed: true,
+        ready: true,
+        message: `${DISPLAY_NAME} API (SDK mode); the Gemini CLI is still being checked: ${cli.message}`,
+      };
+    }
     if (apiKey && !cli.ready) {
       return {
         installed: true,
@@ -1296,6 +1304,7 @@ class GeminiProvider implements AIAgentProvider {
         message: `${DISPLAY_NAME} API (SDK mode); the Gemini CLI is not usable: ${cli.message}`,
       };
     }
+    if (cli.checking) throw new StatusCheckTimeoutError(cli.message);
     return cli;
   }
 
@@ -1846,6 +1855,25 @@ export interface GeminiCliReadiness {
   version?: string;
   message: string;
   nextStep?: string;
+  /**
+   * True when `gemini --version` ran out of time (BOFF-36504): the state is
+   * not known yet, and `ready: false` must not be shown as "not usable".
+   */
+  checking?: boolean;
+}
+
+/**
+ * Error of a status check that ran out of time. vibe-plugin-ai's status
+ * tracker keeps the provider's last known state for it, or shows the
+ * provider as still being checked, instead of "not installed" or "not
+ * usable" (BOFF-36504).
+ */
+export class StatusCheckTimeoutError extends Error {
+  readonly code = "STATUS_CHECK_TIMEOUT";
+  constructor(message: string) {
+    super(message);
+    this.name = "StatusCheckTimeoutError";
+  }
 }
 
 /**
@@ -1898,7 +1926,18 @@ export async function geminiCliRunnable(
     argv: [bin],
     viaBun: false,
   };
-  const version = await commandVersion(launch.argv, host);
+  const check = await commandVersionCheck(launch.argv, host);
+  if (check.state === "timeout") {
+    // Installed, but too slow to answer on a busy machine. That says nothing
+    // about whether it works, so it is not reported as broken (BOFF-36504).
+    return {
+      installed: true,
+      ready: false,
+      checking: true,
+      message: `${DISPLAY_NAME} CLI is installed at ${bin} but did not answer \`gemini --version\` in time; the agent's machine is busy. Checking again.`,
+    };
+  }
+  const version = check.state === "ok" ? check.version : null;
   if (!version) {
     return {
       installed: true,
@@ -2059,6 +2098,16 @@ export function createPrereqsRoutes(
   return new Elysia({ prefix: "/prereqs" })
     .get("/status", async () => {
       const r = await readiness();
+      if (r.checking) {
+        // Still being checked: nothing is missing as far as we know, and
+        // nothing should be installed over a CLI that is only slow.
+        return {
+          satisfied: false,
+          checking: true,
+          message: r.message,
+          missing: [],
+        };
+      }
       return {
         satisfied: r.ready,
         missing: r.ready
@@ -2074,8 +2123,16 @@ export function createPrereqsRoutes(
       };
     })
     .post("/install", async () => {
-      if ((await readiness()).ready)
+      const before = await readiness();
+      if (before.ready)
         return prereqInstallResult(CLI_COMMAND, { ok: true, message: "" });
+      if (before.checking) {
+        // A CLI that is only slow to answer is not installed again.
+        return prereqInstallResult(CLI_COMMAND, {
+          ok: false,
+          message: `${before.message} Nothing was installed; check again in a minute.`,
+        });
+      }
       const outcome = await install();
       if (outcome.ok) {
         const after = await readiness();

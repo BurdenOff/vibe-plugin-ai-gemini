@@ -304,10 +304,20 @@ export function resolveCli(
 /** How long a failed version check is remembered before it is retried. */
 export const FAILED_VERSION_TTL_MS = 15_000;
 
+/**
+ * Outcome of `<cli> --version`. `timeout` means the CLI did not answer in
+ * time, which on a busy machine says nothing about whether it is installed
+ * (BOFF-36504): callers must not report it as missing or broken.
+ */
+export type VersionCheck =
+  { state: "ok"; version: string } | { state: "failed" } | { state: "timeout" };
+
 interface VersionCacheEntry {
   mtimeMs: number;
   at: number;
-  value: Promise<string | null>;
+  value: Promise<VersionCheck>;
+  /** False while the run is still going; its callers share its answer. */
+  settled: boolean;
 }
 
 const versionCache = new Map<string, VersionCacheEntry>();
@@ -320,25 +330,29 @@ export function clearVersionCache(): void {
 /**
  * Time limit for the second try of a version check that timed out. The first
  * start of a CLI can be slow: Windows Defender scans a new binary, and the
- * agent checks every provider at once when it starts (BOFF-33913).
+ * agent checks every provider at once when it starts (BOFF-33913). On a
+ * machine under heavy load the Gemini CLI took 28 to 34 s to print its
+ * version (BOFF-36504), so the second try waits 45 s; vibe-plugin-ai's status
+ * tracker gives a check up after 60 s.
  */
-export const VERSION_RETRY_TIMEOUT_MS = 30_000;
+export const VERSION_RETRY_TIMEOUT_MS = 45_000;
 
 async function runVersion(
   launch: string[],
   args: string[],
   host: VendorCliEnv,
   timeoutMs: number,
-): Promise<string | null> {
+): Promise<VersionCheck> {
   let res = await host.run([...launch, ...args], { timeoutMs });
   if (res.timedOut && timeoutMs < VERSION_RETRY_TIMEOUT_MS) {
     res = await host.run([...launch, ...args], {
       timeoutMs: VERSION_RETRY_TIMEOUT_MS,
     });
   }
-  if (res.exitCode !== 0) return null;
+  if (res.timedOut && res.exitCode !== 0) return { state: "timeout" };
+  if (res.exitCode !== 0) return { state: "failed" };
   const line = (res.stdout.trim() || res.stderr.trim()).split("\n")[0] ?? "";
-  return line.trim() || "installed";
+  return { state: "ok", version: line.trim() || "installed" };
 }
 
 /**
@@ -360,6 +374,8 @@ export async function cliVersion(
 /**
  * Like `cliVersion`, for a launch command from `cliLaunch` (for example
  * `[bun, script]`). The cache follows the last part, the file that runs.
+ * A check that ran out of time is null here; use `commandVersionCheck` to
+ * tell it apart from a CLI that failed.
  */
 export async function commandVersion(
   launch: string[],
@@ -367,22 +383,48 @@ export async function commandVersion(
   args: string[] = ["--version"],
   timeoutMs = 8000,
 ): Promise<string | null> {
+  const check = await commandVersionCheck(launch, host, args, timeoutMs);
+  return check.state === "ok" ? check.version : null;
+}
+
+/**
+ * `<cli> --version` with its outcome: the version, a failure, or a timeout.
+ * A version the binary answered is kept until the file changes, so a later
+ * slow run cannot take it away. A failure is remembered for
+ * `FAILED_VERSION_TTL_MS`. A timeout is never remembered: the next call
+ * asks again (BOFF-36504). Concurrent callers share one run.
+ */
+export async function commandVersionCheck(
+  launch: string[],
+  host: VendorCliEnv = hostEnv(),
+  args: string[] = ["--version"],
+  timeoutMs = 8000,
+): Promise<VersionCheck> {
   const file = launch[launch.length - 1];
-  if (!file) return null;
+  if (!file) return { state: "failed" };
   const mtimeMs = host.mtimeMs?.(file) ?? null;
   if (mtimeMs === null) return runVersion(launch, args, host, timeoutMs);
   const key = `${launch.join("\u0000")}\u0000\u0000${args.join("\u0000")}`;
   const cached = versionCache.get(key);
   if (cached && cached.mtimeMs === mtimeMs) {
+    if (!cached.settled) return cached.value;
     const value = await cached.value;
-    if (value !== null || Date.now() - cached.at < FAILED_VERSION_TTL_MS)
+    if (value.state === "ok") return value;
+    if (
+      value.state === "failed" &&
+      Date.now() - cached.at < FAILED_VERSION_TTL_MS
+    )
       return value;
   }
   const entry: VersionCacheEntry = {
     mtimeMs,
     at: Date.now(),
     value: runVersion(launch, args, host, timeoutMs),
+    settled: false,
   };
+  entry.value = entry.value.finally(() => {
+    entry.settled = true;
+  });
   versionCache.set(key, entry);
   return entry.value;
 }
