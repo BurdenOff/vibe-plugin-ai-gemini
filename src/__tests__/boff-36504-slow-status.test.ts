@@ -182,7 +182,7 @@ describe("BOFF-36504: prerequisites while the CLI is still being checked", () =>
     const app = createPrereqsRoutes(
       () => {
         installs += 1;
-        return { ok: true, message: "installed" };
+        return { ok: true, message: "installed", manual: "" };
       },
       () => ({
         installed: true,
